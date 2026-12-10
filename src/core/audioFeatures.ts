@@ -70,7 +70,7 @@ export function fft(re: Float64Array, im: Float64Array, inverse: boolean): void 
 
 export function nextPow2(n: number): number {
   let s = 1;
-  while (s < n) s <<= 1;
+  while (s < n) s *= 2;
   return s;
 }
 
@@ -208,6 +208,38 @@ export function bandFeatures(samples: Float32Array, sr: number): RawFeatures {
   return featuresFromEnergy(e.energy(), e.frames);
 }
 
+// Каналы несут разный звук хотя бы на одном звучащем участке: сходство отпечатков каналов по участкам в минуту
+// ниже ALT_SIMILARITY. У рекордера тестера церемонию на улице слышал только левый канал (сходство 0,31), камера
+// с петличкой в одном канале — 0,27 на всю длину; у обычной стереокамеры — 0,7–1,0. Участки тише четверти
+// обычного уровня не считаются: в паузах оба канала — шум, и их несходство ничего не говорит.
+// Только у записей длиннее двух участков: на коротком клипе выбор канала по ясности и так сделан по самому участку,
+// а беда — один канал на часы записи.
+export const ALT_SIMILARITY = 0.6;
+const ALT_SEGMENT = 60; // секунд
+export function channelsDiffer(a: Features, b: Features): boolean {
+  const n = Math.min(a.frames, b.frames);
+  const B = a.bands;
+  const seg = ALT_SEGMENT * FEAT_RATE;
+  const parts: { sab: number; saa: number; sbb: number }[] = [];
+  for (let s = 0; s < n; s += seg) {
+    const e = Math.min(n, s + seg);
+    if (e - s < seg / 2 && parts.length) break;
+    let sab = 0;
+    let saa = 0;
+    let sbb = 0;
+    for (let i = s * B; i < e * B; i++) {
+      sab += a.data[i] * b.data[i];
+      saa += a.data[i] * a.data[i];
+      sbb += b.data[i] * b.data[i];
+    }
+    parts.push({ sab, saa, sbb });
+  }
+  if (parts.length < 2) return false;
+  const loud = parts.map((p) => Math.max(p.saa, p.sbb));
+  const usual = median(Float64Array.from(loud).sort());
+  return parts.some((p, i) => loud[i] >= usual / 4 && p.saa > 0 && p.sbb > 0 && p.sab / Math.sqrt(p.saa * p.sbb) < ALT_SIMILARITY);
+}
+
 // Каналы с разным звуком (внешний микрофон и встроенный) — берём тот, где атаки звука чётче.
 export function pickChannel(channels: Float32Array[], sr: number, peakOf: (s: Float32Array) => number, silenceDb: number): { feat: Features; channel: number; peakDb: number } {
   let best: { feat: Features; channel: number; peakDb: number; clarity: number } | null = null;
@@ -269,30 +301,172 @@ export function poolFeatures(f: Features, k: number): Features {
   return { frames: n, bands: f.bands, data: out };
 }
 
-export function xcorrFeatures(target: Features, ref: Features, minOverlap: number): ScoreTable | null {
+export interface XcorrSpectrum {
+  size: number;
+  re: Float64Array[];
+  im: Float64Array[];
+  bytes: number;
+}
+
+export type XcorrCache = Map<Features, XcorrSpectrum>;
+
+export function createXcorrCache(): XcorrCache {
+  return new Map();
+}
+
+const CACHE_MIN_SIZE = 32768;
+const CACHE_MAX_BYTES = 256 * 1024 * 1024;
+
+function buildHalfSpectra(f: Features, size: number): XcorrSpectrum {
+  const half = size >> 1;
+  const B = f.bands;
+  const n = f.frames;
+  const len = half + 1;
+  const re: Float64Array[] = new Array(B);
+  const im: Float64Array[] = new Array(B);
+  const zr = new Float64Array(size);
+  const zi = new Float64Array(size);
+  for (let b = 0; b < B; b += 2) {
+    zr.fill(0);
+    zi.fill(0);
+    for (let i = 0; i < n; i++) zr[i] = f.data[i * B + b];
+    const hasSecond = b + 1 < B;
+    if (hasSecond) for (let i = 0; i < n; i++) zi[i] = f.data[i * B + b + 1];
+    fft(zr, zi, false);
+    const re0 = new Float64Array(len);
+    const im0 = new Float64Array(len);
+    re0[0] = zr[0];
+    re0[half] = zr[half];
+    if (hasSecond) {
+      const re1 = new Float64Array(len);
+      const im1 = new Float64Array(len);
+      re1[0] = zi[0];
+      re1[half] = zi[half];
+      for (let k = 1; k < half; k++) {
+        const nk = size - k;
+        re0[k] = 0.5 * (zr[k] + zr[nk]);
+        im0[k] = 0.5 * (zi[k] - zi[nk]);
+        re1[k] = 0.5 * (zi[k] + zi[nk]);
+        im1[k] = 0.5 * (zr[nk] - zr[k]);
+      }
+      re[b] = re0;
+      im[b] = im0;
+      re[b + 1] = re1;
+      im[b + 1] = im1;
+    } else {
+      for (let k = 1; k < half; k++) {
+        re0[k] = zr[k];
+        im0[k] = zi[k];
+      }
+      re[b] = re0;
+      im[b] = im0;
+    }
+  }
+  return { size, re, im, bytes: B * 2 * len * 8 };
+}
+
+function getCachedSpectra(cache: XcorrCache, f: Features, size: number): XcorrSpectrum {
+  const hit = cache.get(f);
+  if (hit && hit.size === size) {
+    cache.delete(f);
+    cache.set(f, hit);
+    return hit;
+  }
+  const spec = buildHalfSpectra(f, size);
+  let total = spec.bytes;
+  for (const v of cache.values()) total += v.bytes;
+  for (const [k, v] of cache) {
+    if (total <= CACHE_MAX_BYTES) break;
+    cache.delete(k);
+    total -= v.bytes;
+  }
+  cache.set(f, spec);
+  return spec;
+}
+
+export function xcorrFeatures(target: Features, ref: Features, minOverlap: number, cache?: XcorrCache): ScoreTable | null {
   const n = target.frames;
   const m = ref.frames;
   const B = target.bands;
-  if (n < 2 || m < 2 || n + m - 2 * minOverlap < 0) return null;
+  if (n < 2 || m < 2 || n < minOverlap || m < minOverlap || n + m - 2 * minOverlap < 0) return null;
   const size = nextPow2(n + m);
+  const half = size >> 1;
   const accR = new Float64Array(size);
   const accI = new Float64Array(size);
-  const ar = new Float64Array(size);
-  const ai = new Float64Array(size);
-  const br = new Float64Array(size);
-  const bi = new Float64Array(size);
-  for (let b = 0; b < B; b++) {
-    ar.fill(0);
-    ai.fill(0);
-    br.fill(0);
-    bi.fill(0);
-    for (let j = 0; j < m; j++) ar[j] = ref.data[j * B + b];
-    for (let i = 0; i < n; i++) br[i] = target.data[i * B + b];
-    fft(ar, ai, false);
-    fft(br, bi, false);
-    for (let k = 0; k < size; k++) {
-      accR[k] += ar[k] * br[k] + ai[k] * bi[k];
-      accI[k] += ai[k] * br[k] - ar[k] * bi[k];
+  const zr = new Float64Array(size);
+  const zi = new Float64Array(size);
+
+  if (cache && size >= CACHE_MIN_SIZE) {
+    const longRef = m >= n;
+    const longF = longRef ? ref : target;
+    const shortF = longRef ? target : ref;
+    const sn = shortF.frames;
+    const inv = longRef ? 1 : -1;
+    const spec = getCachedSpectra(cache, longF, size);
+    for (let b = 0; b < B; b += 2) {
+      zr.fill(0);
+      zi.fill(0);
+      for (let i = 0; i < sn; i++) zr[i] = shortF.data[i * B + b];
+      const hasSecond = b + 1 < B;
+      if (hasSecond) for (let i = 0; i < sn; i++) zi[i] = shortF.data[i * B + b + 1];
+      fft(zr, zi, false);
+      const lre0 = spec.re[b];
+      const lim0 = spec.im[b];
+      accR[0] += lre0[0] * zr[0];
+      accR[half] += lre0[half] * zr[half];
+      if (hasSecond) {
+        const lre1 = spec.re[b + 1];
+        const lim1 = spec.im[b + 1];
+        accR[0] += lre1[0] * zi[0];
+        accR[half] += lre1[half] * zi[half];
+        for (let k = 1; k < half; k++) {
+          const nk = size - k;
+          const x0r = 0.5 * (zr[k] + zr[nk]);
+          const x0i = 0.5 * (zi[k] - zi[nk]);
+          const x1r = 0.5 * (zi[k] + zi[nk]);
+          const x1i = 0.5 * (zr[nk] - zr[k]);
+          const pr = (lre0[k] * x0r + lim0[k] * x0i) + (lre1[k] * x1r + lim1[k] * x1i);
+          const pi = inv * ((lim0[k] * x0r - lre0[k] * x0i) + (lim1[k] * x1r - lre1[k] * x1i));
+          accR[k] += pr;
+          accI[k] += pi;
+          accR[nk] += pr;
+          accI[nk] -= pi;
+        }
+      } else {
+        for (let k = 1; k < half; k++) {
+          const nk = size - k;
+          const pr = lre0[k] * zr[k] + lim0[k] * zi[k];
+          const pi = inv * (lim0[k] * zr[k] - lre0[k] * zi[k]);
+          accR[k] += pr;
+          accI[k] += pi;
+          accR[nk] += pr;
+          accI[nk] -= pi;
+        }
+      }
+    }
+  } else {
+    // Оба входа вещественные: считаем их спектры за один комплексный БПФ.
+    for (let b = 0; b < B; b++) {
+      zr.fill(0);
+      zi.fill(0);
+      for (let j = 0; j < m; j++) zr[j] = ref.data[j * B + b];
+      for (let i = 0; i < n; i++) zi[i] = target.data[i * B + b];
+      fft(zr, zi, false);
+      accR[0] += zr[0] * zi[0];
+      accR[half] += zr[half] * zi[half];
+      for (let k = 1; k < half; k++) {
+        const nk = size - k;
+        const xr = 0.5 * (zr[k] + zr[nk]);
+        const xi = 0.5 * (zi[k] - zi[nk]);
+        const yr = 0.5 * (zi[k] + zi[nk]);
+        const yi = 0.5 * (zr[nk] - zr[k]);
+        const pr = xr * yr + xi * yi;
+        const pi = xi * yr - xr * yi;
+        accR[k] += pr;
+        accI[k] += pi;
+        accR[nk] += pr;
+        accI[nk] -= pi;
+      }
     }
   }
   fft(accR, accI, true);

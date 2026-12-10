@@ -34,6 +34,11 @@ function t(num: number, den: number): string {
 const frames = (n: number, r: Rate) => t(n * r.den, r.num);
 const samples = (n: number, sr: number) => t(n, sr);
 
+function addFrames(start: string, count: number, rate: Rate): string {
+  const [num, den = '1'] = start.slice(0, -1).split('/');
+  return t(Number(num) * rate.num + count * rate.den * Number(den), Number(den) * rate.num);
+}
+
 // Начало файла по его тайм-коду: в кадрах клипа (видео) или в сэмплах (звук с BWF).
 function assetStartFrames(c: ClipMeta, r: Rate): number {
   if (!c.tc || c.tc.source === 'bwf') return 0;
@@ -119,18 +124,18 @@ export function buildFcpxml(cameras: Camera[], result: SyncResult, opts: ExportO
     return words ? `<keyword start="${start}" duration="${duration}" value="${esc(words)}"/>` : '';
   };
 
-  const items: { lane: number; offset: number; xml: string }[] = [];
   const entries: { lane: number; offset: number; dur: number; c: ClipMeta; start: string; track: string }[] = [];
   const lastOf = new Map<number, (typeof entries)[number]>();
   let endFrame = 0;
-  // Порядок дорожек (core/trackOrder.ts): ближе к основной — камера с наибольшим количеством материала, выше — те,
-  // где его меньше; звук без видео — под основной, сверху вниз от меньшего к большему. Как на таймлинии программы.
-  const ordered = trackOrder(cameras);
-  // Номера видео растут вверх от основной: раздаём их снизу — от дорожки с наибольшим количеством материала,
-  // у камеры с наложениями её вторая строка ниже первой, как на таймлинии программы.
-  for (const cam of [...ordered].reverse()) {
+  // Порядок дорожек (core/trackOrder.ts): при расстановке по материалу ближе к основной — камера с наибольшим
+  // количеством материала, выше — те, где его меньше; без неё — первая камера lane 1 (V1), вторая lane 2 (V2).
+  // Звук без видео — под основной, сверху вниз по порядку дорожек.
+  const byMaterial = opts.materialOrder ?? true;
+  const ordered = trackOrder(cameras, byMaterial);
+  const videoOrder = byMaterial ? [...ordered].reverse() : ordered;
+  for (const cam of videoOrder) {
     const own = result.placements.filter((p) => p.cameraId === cam.id && clipsById.get(p.clipId)?.hasVideo);
-    for (const l of [...new Set(own.map((p) => p.lane))].sort((a, b) => b - a)) lane(cam.id, l, true);
+    for (const l of [...new Set(own.map((p) => p.lane))].sort((a, b) => a - b)) lane(cam.id, l, true);
   }
   for (const cam of ordered) {
     const list = result.placements.filter((p) => p.cameraId === cam.id).sort((a, b) => a.start - b.start);
@@ -165,27 +170,13 @@ export function buildFcpxml(cameras: Camera[], result: SyncResult, opts: ExportO
       entries.push(entry);
     }
   }
-  // Без звука камер: клип камеры — <clip> с одной картинкой (<video>), звук остаётся у рекордеров. srcEnable="video"
-  // у asset-clip DaVinci 21.2 не понимает — клип приходил со звуком (проверено на живом DaVinci 2026-11-12).
-  const pictureOnly = (c: ClipMeta) => c.hasVideo && opts.cameraAudio === false && c.audioChannels > 0;
-  const clipXml = (e: (typeof entries)[number], lanes: boolean) => {
-    const lane = lanes ? ` lane="${e.lane}"` : '';
+  const cameraAudio = opts.cameraAudio !== false;
+  const clipXml = (e: (typeof entries)[number], offset = frames(e.offset, seq), lane = 0) => {
     const dur = frames(e.dur, seq);
-    if (lanes && pictureOnly(e.c)) {
-      return `<clip name="${esc(e.c.name)}"${lane} offset="${frames(e.offset, seq)}" start="${e.start}" duration="${dur}" format="${formatOf(e.c)}" tcFormat="NDF">`
-        + `<video ref="${assetOf(e.c)}" offset="${e.start}" start="${e.start}" duration="${dur}"/>${keyword(e.c, e.start, dur)}</clip>`;
-    }
-    return `<asset-clip ref="${assetOf(e.c)}"${lane} offset="${frames(e.offset, seq)}" start="${e.start}" duration="${dur}" name="${esc(e.c.name)}"${e.c.hasVideo ? ` format="${formatOf(e.c)}"` : ''} tcFormat="NDF">${keyword(e.c, e.start, dur)}</asset-clip>`;
+    const position = lane ? ` lane="${lane}"` : '';
+    return `<asset-clip ref="${assetOf(e.c)}"${position} offset="${offset}" start="${e.start}" duration="${dur}" name="${esc(e.c.name)}"${e.c.hasVideo ? ` format="${formatOf(e.c)}"` : ''} tcFormat="NDF">${keyword(e.c, e.start, dur)}</asset-clip>`;
   };
-  for (const e of entries) {
-    endFrame = Math.max(endFrame, e.offset + e.dur);
-    items.push({ lane: e.lane, offset: e.offset, xml: clipXml(e, true) });
-  }
-  // Порядок в файле — по дорожкам: сначала звук без видео (рекордер), потом камеры сверху вниз, в каждой — по времени.
-  // DaVinci раскладывает звук клипов по дорожкам в том порядке, в каком встречает их в файле: так звук каждой камеры
-  // ложится в том же порядке, что и её видео, а не по тому, какая камера включилась раньше.
-  const laneOrder = (l: number) => (l < 0 ? -l : 1000 + l);
-  items.sort((a, b) => laneOrder(a.lane) - laneOrder(b.lane) || a.offset - b.offset);
+  for (const e of entries) endFrame = Math.max(endFrame, e.offset + e.dur);
 
   // Клипы события — как в браузере Final Cut: целиком, со своими ключевыми словами. Отсюда DaVinci их и берёт.
   const browser = [...keywordsOf.keys()].map((id) => {
@@ -203,9 +194,7 @@ export function buildFcpxml(cameras: Camera[], result: SyncResult, opts: ExportO
   // Мультикам: каждая дорожка — ракурс, клипы в нём подряд на своих местах, пустоты — промежутками. На таймлинии —
   // один мультикам-клип: картинка с первой камеры, звук — с первого рекордера (если его нет — с той же камеры).
   let multicamXml = '';
-  let spineXml = `<gap name="${esc(opts.name)}" offset="0s" start="0s" duration="${total}">
-${items.map((i) => i.xml).join('\n')}
-</gap>`;
+  let spineXml: string;
   let browserMc = '';
   if (opts.multicam && entries.length) {
     // Ракурсы: камеры сверху вниз, потом звук без видео.
@@ -217,7 +206,7 @@ ${items.map((i) => i.xml).join('\n')}
       let pos = 0;
       for (const e of list) {
         if (e.offset > pos) parts.push(`<gap name="Gap" offset="${frames(pos, seq)}" start="0s" duration="${frames(e.offset - pos, seq)}"/>`);
-        parts.push(clipXml(e, false));
+        parts.push(clipXml(e));
         pos = e.offset + e.dur;
       }
       return `<mc-angle name="${esc(list[0].track)}" angleID="${angleId(l)}">\n${parts.join('\n')}\n</mc-angle>`;
@@ -233,6 +222,47 @@ ${items.map((i) => i.xml).join('\n')}
     multicamXml = `\n<media id="mc1" name="${mcName}">\n<multicam format="r0" tcStart="0s" tcFormat="NDF">\n${angles.join('\n')}\n</multicam>\n</media>`;
     spineXml = `<mc-clip ref="mc1" offset="0s" start="0s" duration="${total}" name="${mcName}">${sources}</mc-clip>`;
     browserMc = `\n<mc-clip ref="mc1" start="0s" duration="${total}" name="${mcName}">${sources}</mc-clip>`;
+  } else {
+    type Entry = (typeof entries)[number];
+    type Connected = { entry: Entry; lane: number; media: 'video' | 'audio' };
+    const body = (e: Entry, media: Connected['media'], offset: string, lane = 0, children = '') => {
+      if (!e.c.hasVideo) return clipXml(e, offset, lane);
+      const duration = frames(e.dur, seq);
+      const position = lane ? ` lane="${lane}"` : '';
+      const format = media === 'video' ? ` format="${formatOf(e.c)}"` : '';
+      const source = `<${media} ref="${assetOf(e.c)}" offset="${e.start}" start="${e.start}" duration="${duration}"/>`;
+      return `<clip name="${esc(e.c.name)}"${position} offset="${offset}" start="${e.start}" duration="${duration}"${format} tcFormat="NDF">${source}${children}${keyword(e.c, e.start, duration)}</clip>`;
+    };
+    // V1 занимает основную линию. Звук камеры получает собственную дорожку с тем же номером.
+    // Рекордеры начинаются после всех видео, даже если на части видео нет звука.
+    const connected: Connected[] = [];
+    for (const e of entries) {
+      if (e.lane > 1) connected.push({ entry: e, lane: e.lane - 1, media: 'video' });
+      if (e.lane > 0 && e.c.audioChannels > 0 && cameraAudio) connected.push({ entry: e, lane: -e.lane, media: 'audio' });
+      if (e.lane < 0) connected.push({ entry: e, lane: e.lane - (cameraAudio ? nextUp - 1 : 0), media: 'audio' });
+    }
+    connected.sort((a, b) => a.entry.offset - b.entry.offset || b.lane - a.lane);
+    let cursor = 0;
+    const childrenOf = (start: string, offset: number, end: number) => {
+      const children: string[] = [];
+      while (cursor < connected.length && connected[cursor].entry.offset < end) {
+        const { entry, lane, media } = connected[cursor++];
+        children.push(body(entry, media, addFrames(start, entry.offset - offset, seq), lane));
+      }
+      return children.join('\n');
+    };
+    const gap = (offset: number, end: number) =>
+      `<gap offset="${frames(offset, seq)}" start="0s" duration="${frames(end - offset, seq)}">${childrenOf('0s', offset, end)}</gap>`;
+    const primary = entries.filter((e) => e.lane === 1).sort((a, b) => a.offset - b.offset);
+    const spine: string[] = [];
+    let end = 0;
+    for (const e of primary) {
+      if (e.offset > end) spine.push(gap(end, e.offset));
+      end = e.offset + e.dur;
+      spine.push(body(e, 'video', frames(e.offset, seq), 0, childrenOf(e.start, e.offset, end)));
+    }
+    if (end < endFrame || !spine.length) spine.push(gap(end, Math.max(1, endFrame)));
+    spineXml = spine.join('\n');
   }
 
   return `<?xml version="1.0" encoding="UTF-8"?>

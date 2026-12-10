@@ -10,7 +10,7 @@ const api = {
     ipcRenderer.on('scan:progress', listener);
     return () => ipcRenderer.removeListener('scan:progress', listener);
   },
-  onAutoload: (cb: (p: { folders: string[]; sync: boolean; tab?: string; at?: string; menu?: boolean; view?: string; control?: string; mode?: string; qr?: boolean; preview?: string }) => void) => {
+  onAutoload: (cb: (p: { folders: string[]; sync: boolean; tab?: string; at?: string; menu?: boolean; order?: boolean; view?: string; control?: string; mode?: string; qr?: boolean; preview?: string }) => void) => {
     ipcRenderer.on('app:autoload', (_e, p) => cb(p));
   },
   grabFrame: (path: string, seconds: number): Promise<string | null> => ipcRenderer.invoke('media:grab', path, seconds),

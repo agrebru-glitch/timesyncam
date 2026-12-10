@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { copyStart, driftJobs, judgeCopy, withDriftCopies } from '../src/core/driftExport.ts';
@@ -81,7 +81,9 @@ test('Выровненная копия совпадает с камерой п�
     const recPath = await wav(dir, 'ZOOM0003.WAV', rec, true);
     const checks = [9, 27, 45, 63, 78].map((at) => ({ refId: 'cam', refPath, refChannel: 0, at, refAt: at }));
     const out = join(dir, 'out');
-    await mkdir(out);
+    await mkdir(join(out, 'Zoom'), { recursive: true });
+    const existing = join(out, 'Zoom', 'ZOOM0003_drift+0.013s.wav');
+    await writeFile(existing, 'пользовательский файл');
     const good = await renderDriftCopy({ clipId: 'z', deviceId: 'Zoom', path: recPath, ratio: 1 + ppm * 1e-6, ppm, outName: 'Zoom/ZOOM0003_drift+0.013s.wav', checks }, out, () => {});
     assert.ok(good.ok, good.reason ?? '');
     assert.ok(good.checked >= 4, `${good.checked}`);
@@ -91,11 +93,14 @@ test('Выровненная копия совпадает с камерой п�
     assert.equal(info?.format?.tags?.time_reference, '3105216000');
     assert.equal(info?.format?.tags?.date, '2026-09-18');
     // Ход часов оценён вдвое неверно — копия не проходит проверку, на диске от неё ничего не остаётся.
-    assert.ok(good.outPath!.replace(/\\/g, '/').endsWith('/out/Zoom/ZOOM0003_drift+0.013s.wav'), good.outPath ?? '');
+    assert.ok(good.outPath!.replace(/\\/g, '/').endsWith('/out/Zoom/ZOOM0003_drift+0.013s (2).wav'), good.outPath ?? '');
+    assert.equal(await readFile(existing, 'utf8'), 'пользовательский файл');
+    await writeFile(join(out, 'bad.wav.part'), 'прежний промежуточный файл');
     const bad = await renderDriftCopy({ clipId: 'z', deviceId: 'Zoom', path: recPath, ratio: 1 + 3 * ppm * 1e-6, ppm: 3 * ppm, outName: 'bad.wav', checks }, out, () => {});
     assert.ok(!bad.ok && /расходится|не удалось проверить/.test(bad.reason ?? ''), JSON.stringify(bad));
     assert.ok(!existsSync(join(out, 'bad.wav')));
-    assert.deepEqual((await readdir(out)).filter((f) => f.startsWith('bad')), []);
+    assert.deepEqual((await readdir(out)).filter((f) => f.startsWith('bad')), ['bad.wav.part']);
+    assert.equal(await readFile(join(out, 'bad.wav.part'), 'utf8'), 'прежний промежуточный файл');
   } finally {
     await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); // Windows ещё держит свежие файлы
   }

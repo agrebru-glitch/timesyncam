@@ -7,6 +7,7 @@ import { driftJobs, withDriftCopies } from '../../core/driftExport.ts';
 import { moveToEnd, problemClips } from '../../core/exportOptions.ts';
 import { useApp } from '../App.tsx';
 import { api } from '../api.ts';
+import { playNotifySound } from '../notifySound.ts';
 
 const RESOLUTIONS = [
   { w: 1920, h: 1080, label: 'Full HD 1920×1080' },
@@ -90,6 +91,7 @@ export function ExportDialog() {
       height: h,
       cameraAudio: !(noCamAudio && hasRecorder && cameraHasAudio),
       multicam: multicam && format === 'fcpxml',
+      materialOrder: state.materialOrder,
     };
     const build = (c: typeof state.cameras, s0: typeof sync) => {
       const s = toEnd && problemCount ? moveToEnd(s0, problems) : s0;
@@ -101,49 +103,53 @@ export function ExportDialog() {
     } catch {
       // запоминать выбор необязательно
     }
-    const safe = (name.trim() || 'TimesynCam').replace(/[\\/:*?"<>|]/g, '_');
-    const fileName = `${safe}.${format === 'fcpxml' ? 'fcpxml' : 'xml'}`;
-    if (!driftOn || !jobs.length) {
-      const path = await api.saveExport(fileName, build(state.cameras, sync));
-      setBusy(false);
-      if (path) {
-        dispatch({ type: 'export-open', open: false });
-        dispatch({ type: 'toast', text: 'Таймлиния сохранена', revealPath: path });
+    try {
+      const safe = (name.trim() || 'TimesynCam').replace(/[\\/:*?"<>|]/g, '_');
+      const fileName = `${safe}.${format === 'fcpxml' ? 'fcpxml' : 'xml'}`;
+      if (!driftOn || !jobs.length) {
+        const path = await api.saveExport(fileName, build(state.cameras, sync));
+        if (path) {
+          dispatch({ type: 'export-open', open: false });
+          dispatch({ type: 'toast', text: 'Таймлиния сохранена', revealPath: path });
+        }
+        return;
       }
-      return;
-    }
-    // С выравниванием: место для XML, копии звука рядом с ним, проверка каждой копии по звуку, потом XML.
-    const path = await api.chooseExport(fileName);
-    if (!path) {
+      // С выравниванием: место для XML, копии звука рядом с ним, проверка каждой копии по звуку, потом XML.
+      const path = await api.chooseExport(fileName);
+      if (!path) return;
+      // Ход — и в окне, и в строке состояния: окно экспорта могут закрыть, а выравнивание идёт дальше.
+      const show = (text: string | null) => {
+        setProgress(text);
+        dispatch({ type: 'export-run', text });
+      };
+      show('Выравниваю звук…');
+      const off = api.onDriftProgress(({ done, total }) => show(`Выравниваю звук: запись ${Math.min(total, Math.floor(done) + 1)} из ${total}, ${Math.round((done / total) * 100)}%`));
+      const done = await api.renderDrift(path, jobs).finally(() => {
+        off();
+        show(null);
+      });
+      const mod = withDriftCopies(state.cameras, sync, jobs, done ?? []);
+      const saved = await api.writeExport(path, build(mod.cameras, mod.sync));
+      if (!saved) return;
+      if (jobs.length > 0) playNotifySound('sync');
+      const ok = (done ?? []).filter((r) => r.ok).length;
+      // Почему не выровнено — первая причина: не прошла проверку по звуку, не записалась копия или сбой потока.
+      const why = done === null ? 'выравнивание прервалось' : done.find((r) => !r.ok)?.reason;
+      dispatch({ type: 'export-open', open: false });
+      dispatch({
+        type: 'toast',
+        text: ok < jobs.length
+          ? `Таймлиния сохранена. Выровнено записей: ${ok} из ${jobs.length}, у остальных в XML оригиналы${why ? ` (${why})` : ''}`
+          : `Таймлиния сохранена, звук выровнен: ${ok} ${ok === 1 ? 'запись' : ok < 5 ? 'записи' : 'записей'}`,
+        revealPath: path,
+      });
+    } catch (e) {
+      dispatch({ type: 'export-run', text: null });
+      setProgress(null);
+      dispatch({ type: 'toast', text: `Не удалось сохранить файл: ${e instanceof Error ? e.message : String(e)}` });
+    } finally {
       setBusy(false);
-      return;
     }
-    // Ход — и в окне, и в строке состояния: окно экспорта могут закрыть, а выравнивание идёт дальше.
-    const show = (text: string | null) => {
-      setProgress(text);
-      dispatch({ type: 'export-run', text });
-    };
-    show('Выравниваю звук…');
-    const off = api.onDriftProgress(({ done, total }) => show(`Выравниваю звук: запись ${Math.min(total, Math.floor(done) + 1)} из ${total}, ${Math.round((done / total) * 100)}%`));
-    const done = await api.renderDrift(path, jobs).finally(() => {
-      off();
-      show(null);
-    });
-    const mod = withDriftCopies(state.cameras, sync, jobs, done ?? []);
-    const saved = await api.writeExport(path, build(mod.cameras, mod.sync));
-    setBusy(false);
-    if (!saved) return;
-    const ok = (done ?? []).filter((r) => r.ok).length;
-    // Почему не выровнено — первая причина: не прошла проверку по звуку, не записалась копия или сбой потока.
-    const why = done === null ? 'выравнивание прервалось' : done.find((r) => !r.ok)?.reason;
-    dispatch({ type: 'export-open', open: false });
-    dispatch({
-      type: 'toast',
-      text: ok < jobs.length
-        ? `Таймлиния сохранена. Выровнено записей: ${ok} из ${jobs.length}, у остальных в XML оригиналы${why ? ` (${why})` : ''}`
-        : `Таймлиния сохранена, звук выровнен: ${ok} ${ok === 1 ? 'запись' : ok < 5 ? 'записи' : 'записей'}`,
-      revealPath: path,
-    });
   };
 
   return (
@@ -240,10 +246,10 @@ export function ExportDialog() {
           таймлиния начинается с 00:00:00:00 — с первого клипа съёмки ({rateValue({ num: Number(rateKey.split('/')[0]), den: Number(rateKey.split('/')[1]) }).toFixed(3).replace(/\.?0+$/, '')} к/с).
           {errors > 0 && <><br /><b style={{ color: 'var(--danger)' }}>Есть ошибки ({errors}):</b> накладывающиеся клипы уйдут на дополнительную дорожку камеры.</>}
           {format === 'fcpxml'
-            ? <><br />Видео встаёт на кадр, звук без видео — точно до сэмпла, как его нашла синхронизация.<br />Resolve: File → Import → Timeline.</>
+            ? <><br />{!multicam && <>Камеры идут парами V1/A1, V2/A2 и дальше. Рекордеры идут ниже камер. </>}Звук рекордера ставится точно до сэмпла.<br />Resolve: File → Import → Timeline.</>
             : format === 'resolve-xml'
               ? <><br />Звук камер — парами к видео: A1 и A2 — левый и правый канал камеры на V1, дальше вверх по видео; рекордеры — ниже всех. Картинка и звук клипа связаны. В XML каждый канал — на своей дорожке: так устроен формат.{hasRecorder && <> Звук рекордера встаёт с точностью до кадра.</>}<br />Resolve: File → Import → Timeline.</>
-              : <><br />В XML каждый канал звука — на своей дорожке: так устроен формат.{hasRecorder && <> Звук рекордера в XML встаёт с точностью до кадра.</>}<br />Premiere Pro: File → Import.</>}
+              : <><br />Звук камер — парами к видео: A1 и A2 — левый и правый канал камеры на V1, дальше по видео; рекордеры — ниже всех. В XML каждый канал звука — на своей дорожке: так устроен формат.{hasRecorder && <> Звук рекордера в XML встаёт с точностью до кадра.</>}<br />Premiere Pro: File → Import.</>}
         </div>
         <div className="dialog-actions">
           <button className="btn" onClick={() => dispatch({ type: 'export-open', open: false })}>Отмена</button>

@@ -21,7 +21,7 @@ export interface MaterialClip {
   audioChannels: number;
 }
 
-const safe = (s: string) => s.replace(/[\\/:*?"<>|]/g, '_').trim() || 'без имени';
+const safe = (s: string) => s.replace(/[\\/:*?"<>|]/g, '_').trim().replace(/\.+$/, '') || 'без имени';
 
 const README = `Расширенный отчёт TimesynCam
 
@@ -86,19 +86,28 @@ async function collectMaterials(outDir: string, clips: MaterialClip[], report: s
   let done = 0;
   onProgress(done, clips.length);
   const sidecarsSeen = new Set<string>();
+  const usedNames = new Map<string, Set<string>>();
   for (const c of clips) {
     const dir = join(outDir, safe(c.camera));
     await mkdir(dir, { recursive: true });
-    const name = basename(c.path);
-    // Сведения о файле — без строки с полным путём и без координат съёмки (телефоны пишут их в теги).
+    const rawName = basename(c.path);
+    const seen = usedNames.get(dir) ?? new Set<string>();
+    usedNames.set(dir, seen);
+    let name = rawName;
+    for (let n = 2; seen.has(name.toLowerCase()); n++) name = `${n}-${rawName}`;
+    seen.add(name.toLowerCase());
+    // Убираем идентификаторы камеры, координаты и произвольные комментарии из тегов формата и потоков.
     let info: FfprobeResult & { format?: { filename?: string } } = {};
     try {
       const r = await runTool('ffprobe', ['-v', 'error', '-print_format', 'json', '-show_format', '-show_streams', c.path], 60000);
       if (r.code === 0) {
         info = JSON.parse(r.stdout.toString('utf8'));
-        if (info.format) info.format.filename = name;
+        if (info.format) info.format.filename = rawName;
         for (const tags of [info.format?.tags, ...(info.streams ?? []).map((s) => s.tags)]) {
-          for (const k of Object.keys(tags ?? {})) if (/location|gps/i.test(k)) tags![k] = '…';
+          if (!tags) continue;
+          for (const [k, value] of Object.entries(tags)) {
+            if (/serial|location|gps|comment/i.test(k) || /(?:[a-z]:[\\/]|\\\\|(?:^|\s)\/(?:Users|home|Volumes)\/)/i.test(value)) delete tags[k];
+          }
         }
         await writeFile(join(dir, `${name}.ffprobe.json`), JSON.stringify(info, null, 1), 'utf8');
       }
@@ -106,9 +115,13 @@ async function collectMaterials(outDir: string, clips: MaterialClip[], report: s
       // сведения необязательны
     }
     // Звук: тот же канал или два, как в клипе, — программа сама выбирает более чистый. Без тегов файла: ffmpeg
-    // переносит их в Opus, а телефоны пишут туда координаты съёмки.
+    // переносит их в Opus, а телефоны пишут туда координаты съёмки. Битрейт — почти без потерь для сверки (192 кбит/с
+    // на стерео, 128 на моно): при 48 кбит/с повтор отчёта у разработчика расходился с прогоном тестера.
     if (c.audioChannels > 0) {
-      await runTool('ffmpeg', ['-v', 'error', '-y', '-i', c.path, '-vn', '-map', '0:a:0', '-map_metadata', '-1', '-map_metadata:s:a', '-1', '-ac', String(Math.min(2, c.audioChannels)), '-c:a', 'libopus', '-b:a', '48k', join(dir, `${name}.opus`)], 30 * 60 * 1000);
+      const ch = Math.min(2, c.audioChannels);
+      const opusPath = join(dir, `${name}.opus`);
+      const r = await runTool('ffmpeg', ['-v', 'error', '-y', '-i', c.path, '-vn', '-map', '0:a:0', '-map_metadata', '-1', '-map_metadata:s:a', '-1', '-ac', String(ch), '-c:a', 'libopus', '-b:a', ch === 2 ? '192k' : '128k', opusPath], 30 * 60 * 1000);
+      if (r.code !== 0) await rm(opusPath, { force: true }).catch(() => {});
     }
     // Служебные файлы камеры рядом с клипом: C0001M01.XML, C0001.XML и подобные.
     let sidecarXml = false;
@@ -116,12 +129,15 @@ async function collectMaterials(outDir: string, clips: MaterialClip[], report: s
       const stem = basename(c.path, extname(c.path)).toLowerCase();
       for (const f of await readdir(dirname(c.path))) {
         const low = f.toLowerCase();
-        if (!/\.(xml|xmp)$/.test(low) || !low.startsWith(stem)) continue;
+        const fStem = low.replace(/\.(xml|xmp)$/, '');
+        if (fStem === low) continue;
+        if (fStem !== stem && fStem !== `${stem}m01` && !fStem.startsWith(`${stem}_`) && !fStem.startsWith(`${stem}-`)) continue;
         if (low.endsWith('.xml')) sidecarXml = true;
         const src = join(dirname(c.path), f);
         if (sidecarsSeen.has(src)) continue;
         sidecarsSeen.add(src);
-        await writeFile(join(dir, f), mask(await readFile(src, 'utf8')), 'utf8');
+        const outSidecar = name === rawName ? f : `${name}-${f}`;
+        await writeFile(join(dir, outSidecar), mask(await readFile(src, 'utf8')), 'utf8');
       }
     } catch {
       // служебных файлов может не быть

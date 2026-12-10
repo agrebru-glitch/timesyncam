@@ -94,13 +94,13 @@ export function Timeline() {
     let y = RULER_H - sy;
     // Сверху — дорожки с меньшим количеством материала, звук — под камерами (core/trackOrder.ts). index — место
     // дорожки в проекте: по нему цвет и куда бросать файлы; pos — место на экране.
-    return trackOrder(state.cameras).map((c, pos) => {
+    return trackOrder(state.cameras, state.materialOrder).map((c, pos) => {
       const h = ROW_H * (lanesByCam.get(c.id) ?? 1);
       const r = { cam: c, index: state.cameras.indexOf(c), pos, y, h };
       y += h;
       return r;
     });
-  }, [state.cameras, lanesByCam, sy]);
+  }, [state.cameras, state.materialOrder, lanesByCam, sy]);
   // Колонка названий прокручивается вместе с дорожками.
   useEffect(() => {
     const el = headsRef.current;
@@ -299,7 +299,9 @@ export function Timeline() {
           g.strokeStyle = 'rgba(255,255,255,0.85)';
           g.lineWidth = 1.5;
           g.beginPath();
-          for (let sx = Math.floor(x0 / 7) * 7 - band; sx < x0 + w; sx += 7) {
+          const vx0 = Math.max(0, x0);
+          const vx1 = Math.min(size.w, x0 + w);
+          for (let sx = Math.floor(vx0 / 7) * 7 - band; sx < vx1; sx += 7) {
             g.moveTo(sx, y0 + h);
             g.lineTo(sx + band, y0 + h - band);
           }
@@ -534,19 +536,23 @@ export function Timeline() {
     };
   }, [menu]);
 
+  const hotRef = useRef({ tab: state.tab, selectedClipId: state.selectedClipId, placements, vp, maxScroll, removeClip });
+  hotRef.current = { tab: state.tab, selectedClipId: state.selectedClipId, placements, vp, maxScroll, removeClip };
+
   // Delete — удалить выделенный клип с таймлинии. На клавиатуре Mac эта клавиша приходит как Backspace.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      const h = hotRef.current;
       const del = e.key === 'Delete' || (isMac && e.key === 'Backspace');
-      if (!del || state.tab !== 'sync' || !state.selectedClipId) return;
+      if (!del || h.tab !== 'sync' || !h.selectedClipId) return;
       const tag = (e.target as HTMLElement).tagName;
       if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
-      const p = placements.find((x) => x.clipId === state.selectedClipId);
-      if (p) removeClip(p.cameraId, p.clipId);
+      const p = h.placements.find((x) => x.clipId === h.selectedClipId);
+      if (p) h.removeClip(p.cameraId, p.clipId);
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  });
+  }, []);
 
   const onMouseDown = (e: React.MouseEvent) => {
     if (!vp || e.button !== 0) return;
@@ -570,6 +576,7 @@ export function Timeline() {
     const el = canvasRef.current;
     if (!el) return;
     const onWheel = (e: WheelEvent) => {
+      const h = hotRef.current;
       // Колесо — как в DaVinci Resolve: просто колесо — дорожки вверх-вниз; Ctrl (на Mac ⌘) + колесо, Shift + колесо
       // и сдвиг трекпада вбок — по времени; Alt (⌥) + колесо и щипок на трекпаде — масштаб. Щипок приходит
       // с ctrlKey — на Mac Ctrl поэтому масштаб, по времени там — ⌘.
@@ -577,23 +584,23 @@ export function Timeline() {
       const pan = !zoom && ((isMac ? e.metaKey : e.ctrlKey) || e.shiftKey || Math.abs(e.deltaX) > Math.abs(e.deltaY));
       if (!zoom && !pan) {
         e.preventDefault();
-        setScrollY((v) => Math.max(0, Math.min(maxScroll, Math.min(v, maxScroll) + e.deltaY)));
+        setScrollY((v) => Math.max(0, Math.min(h.maxScroll, Math.min(v, h.maxScroll) + e.deltaY)));
         return;
       }
-      if (!vp) return;
+      if (!h.vp) return;
       e.preventDefault();
       const rect = el.getBoundingClientRect();
       if (zoom) {
-        dispatch({ type: 'viewport', viewport: zoomAround(vp, Math.exp(e.deltaY * 0.0015), e.clientX - rect.left) });
+        dispatch({ type: 'viewport', viewport: zoomAround(h.vp, Math.exp(e.deltaY * 0.0015), e.clientX - rect.left) });
       } else {
         // Shift + колёсико: Windows отдаёт сдвиг в deltaY, macOS — уже в deltaX.
-        const d = (Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY) * vp.secPerPx;
-        dispatch({ type: 'viewport', viewport: clampViewport({ ...vp, start: vp.start + d })! });
+        const d = (Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY) * h.vp.secPerPx;
+        dispatch({ type: 'viewport', viewport: clampViewport({ ...h.vp, start: h.vp.start + d })! });
       }
     };
     el.addEventListener('wheel', onWheel, { passive: false });
     return () => el.removeEventListener('wheel', onWheel);
-  });
+  }, []);
 
   // Перетаскивание папок и файлов на дорожки: всё, что брошено на дорожку, — в её камеру.
   // Над линейкой — на первую дорожку, ниже последней — на новую.

@@ -1,7 +1,30 @@
-import { spawn } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import type { FfprobeResult } from '../core/clipMeta.ts';
+
+const activeChildren = new Set<ChildProcess>();
+
+function trackChild<T extends ChildProcess>(child: T): T {
+  activeChildren.add(child);
+  const untrack = () => activeChildren.delete(child);
+  child.once('close', untrack);
+  child.once('error', untrack);
+  return child;
+}
+
+// При отмене задачи или выходе останавливаем все живые дочерние процессы (ffmpeg/ffprobe),
+// чтобы worker.terminate() и закрытие окна не оставляли сиротских процессов в системе.
+export function killActiveTools(): void {
+  for (const child of activeChildren) {
+    try {
+      child.kill('SIGKILL');
+    } catch {
+      // процесс мог уже завершиться
+    }
+  }
+  activeChildren.clear();
+}
 
 // ffprobe/ffmpeg: сначала рядом с программой (bin), потом в PATH.
 // Программа, запущенная на Mac из Finder, не видит PATH терминала — поэтому папки Homebrew проверяем сами.
@@ -27,10 +50,12 @@ export function useToolPaths(p: { ffmpeg: string; ffprobe: string }): void {
 
 function run(cmd: string, args: string[], timeoutMs: number): Promise<{ code: number | null; stdout: Buffer; stderr: string }> {
   return new Promise((resolve, reject) => {
-    const child = spawn(cmd, args, { windowsHide: true });
+    const child = trackChild(spawn(cmd, args, { windowsHide: true }));
     const out: Buffer[] = [];
     let err = '';
-    const timer = setTimeout(() => child.kill('SIGKILL'), timeoutMs);
+    const timer = setTimeout(() => {
+      try { child.kill('SIGKILL'); } catch { /* ignore */ }
+    }, timeoutMs);
     child.stdout.on('data', (d: Buffer) => out.push(d));
     child.stderr.on('data', (d: Buffer) => {
       if (err.length < 4000) err += d.toString();
@@ -52,7 +77,7 @@ export function toolPath(name: 'ffmpeg' | 'ffprobe'): string {
 
 // Запуск с потоковым выводом — для чтения длинных записей кусками.
 export function spawnTool(name: 'ffmpeg' | 'ffprobe', args: string[]) {
-  return spawn(name === 'ffmpeg' ? FFMPEG : FFPROBE, args, { windowsHide: true });
+  return trackChild(spawn(name === 'ffmpeg' ? FFMPEG : FFPROBE, args, { windowsHide: true }));
 }
 
 export function runTool(name: 'ffmpeg' | 'ffprobe', args: string[], timeoutMs: number) {

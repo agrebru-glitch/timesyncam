@@ -16,6 +16,8 @@ export function pluralRu(n: number, one: string, few: string, many: string): str
 // 1 ч 12 мин, 3 мин 5 с, 0,4 с
 export function formatDurationHuman(sec: number): string {
   const s = Math.abs(sec);
+  // Меньше десятой секунды — в миллисекундах: «0,0 с» вместо 28 мс сбивало с толку.
+  if (s < 0.095) return `${Math.round(s * 1000)} мс`;
   if (s < 1) return `${s.toFixed(1).replace('.', ',')} с`;
   // Сначала округляем, потом делим на части — иначе выйдет «2 ч 60 мин».
   const totalSec = Math.round(s);

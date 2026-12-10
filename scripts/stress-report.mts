@@ -47,7 +47,8 @@ const source: Device[] = report.cameras.map((c: any): Device => {
   });
   const video = c.clips.some((k: any) => k.hasVideo);
   const role = video ? 'camera' : files.every((f: FileSpec) => f.probe.format?.tags?.time_reference) ? 'recorder'
-    : files.every((f: FileSpec) => timeOfDayFromFilename(f.name) !== null) ? 'lav' : 'other';
+    // Петлички DJI: 20260101_1200_0001_XXXX.wav — время в имени, но со своим хвостом после номера.
+    : files.every((f: FileSpec) => timeOfDayFromFilename(f.name) !== null || /^20\d{6}_\d{4}_\d{3,}/.test(f.name)) ? 'lav' : 'other';
   return { name: c.name, role, files };
 });
 

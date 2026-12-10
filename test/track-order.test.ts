@@ -33,12 +33,12 @@ test('Порядок дорожек: сверху — меньше матери�
   assert.deepEqual(trackOrder([b, a]).map((c) => c.name), ['Б', 'А']);
 });
 
-test('Порядок дорожек в экспорте: V1 — камера с наибольшим количеством материала, звук сверху вниз — от меньшего к большему', () => {
+test('Порядок дорожек в экспорте: V1 — камера с наибольшим количеством материала, везде A1=V1, рекордеры под видео', () => {
   const s = scene();
   const sync = runSync(s.cams);
   const opts = { name: 'T', rate: { num: 25, den: 1 }, width: 1920, height: 1080 };
 
-  // XML (Premiere, Resolve): V1 — нижняя дорожка.
+  // XML (Premiere, Resolve): V1 — нижняя дорожка, A1=V1, рекордеры только-аудио всегда ниже.
   const x7 = buildFcp7Xml(s.cams, sync, opts);
   // Дорожки таймлинии — в <sequence>; выше, в корзинах, у каждого клипа свои <video> и <audio>.
   const seq = x7.slice(x7.indexOf('<sequence'));
@@ -47,19 +47,20 @@ test('Порядок дорожек в экспорте: V1 — камера с 
   assert.deepEqual(tracks(section('video')), ['MAIN1.MP4', 'SIDE1.MP4,SIDE2.MP4']);
   const audio = tracks(section('audio'));
   const first = (name: string) => audio.findIndex((t) => t.includes(name));
-  assert.ok(first('SIDE1.MP4') < first('MAIN1.MP4') && first('MAIN1.MP4') < first('LAV.WAV') && first('LAV.WAV') < first('REC.WAV'), audio.join(' | '));
+  assert.ok(first('MAIN1.MP4') < first('SIDE1.MP4') && first('SIDE1.MP4') < first('LAV.WAV') && first('LAV.WAV') < first('REC.WAV'), audio.join(' | '));
 
-  // FCPXML: lane 1 — ближе всех к основной (ниже всех), звук без видео — под ней, −1 сверху.
+  // FCPXML: первая камера занимает основную линию, рекордеры идут после звука камер.
   const fx = buildFcpxml(s.cams, sync, opts);
-  const laneOf = (name: string) => Number(new RegExp(`<asset-clip [^>]*lane="(-?\\d+)"[^>]*name="${name.replace('.', '\\.')}"`).exec(fx)![1]);
-  assert.equal(laneOf('MAIN1.MP4'), 1);
-  assert.equal(laneOf('SIDE1.MP4'), 2);
-  assert.equal(laneOf('SIDE2.MP4'), 2);
-  assert.equal(laneOf('LAV.WAV'), -1);
-  assert.equal(laneOf('REC.WAV'), -2);
+  const lanesOf = (name: string) => [...fx.matchAll(new RegExp(`<clip name="${name.replace('.', '\\.')}"(?: lane="(-?\\d+)")? `, 'g'))]
+    .map((m) => Number(m[1] ?? 0));
+  assert.deepEqual(lanesOf('MAIN1.MP4'), [0, -1]);
+  assert.deepEqual(lanesOf('SIDE1.MP4'), [1, -2]);
+  assert.deepEqual(lanesOf('SIDE2.MP4'), [1, -2]);
+  assert.match(fx, /<asset-clip [^>]*lane="-3"[^>]*name="LAV\.WAV"/);
+  assert.match(fx, /<asset-clip [^>]*lane="-4"[^>]*name="REC\.WAV"/);
 });
 
-test('XML для DaVinci: звук парами к видео — A1 у камеры на V1, дальше вверх по видео, рекордеры ниже всех; для Premiere — как было', () => {
+test('XML для DaVinci и Premiere: везде A1=V1, дальше вверх по видео, рекордеры ниже всех', () => {
   const s = scene();
   const sync = runSync(s.cams);
   const opts = { name: 'T', rate: { num: 25, den: 1 }, width: 1920, height: 1080 };
@@ -68,14 +69,26 @@ test('XML для DaVinci: звук парами к видео — A1 у каме
     const audio = /<audio>([\s\S]*?)<\/audio>\s*<\/media>/.exec(seq)![1];
     return [...audio.matchAll(/<track[ >][\s\S]*?<\/track>/g)].map((m) => [...new Set([...m[0].matchAll(/<name>([^<]+\.(?:MP4|WAV))<\/name>/g)].map((n) => n[1]))].join(','));
   };
+  const premiere = audioOf(buildFcp7Xml(s.cams, sync, opts));
   const resolve = audioOf(buildFcp7Xml(s.cams, sync, { ...opts, audioOrder: 'video' }));
   const first = (list: string[], name: string) => list.findIndex((t) => t.includes(name));
   assert.equal(first(resolve, 'MAIN1.MP4'), 0, resolve.join(' | '));
   assert.ok(first(resolve, 'MAIN1.MP4') < first(resolve, 'SIDE1.MP4') && first(resolve, 'SIDE1.MP4') < first(resolve, 'LAV.WAV') && first(resolve, 'LAV.WAV') < first(resolve, 'REC.WAV'), resolve.join(' | '));
-  // Видео и корзины те же, что для Premiere; меняется только порядок дорожек звука.
-  const premiere = buildFcp7Xml(s.cams, sync, opts);
-  const davinci = buildFcp7Xml(s.cams, sync, { ...opts, audioOrder: 'video' });
-  const bins = (x: string) => x.slice(0, x.indexOf('<sequence'));
-  assert.equal(bins(davinci), bins(premiere));
-  assert.deepEqual([...audioOf(premiere)].sort(), [...resolve].sort());
+  assert.deepEqual(premiere, resolve);
+});
+
+test('Без расстановки по продолжительности (ответ «Нет» перед синхронизацией) — порядок добавления: V1=A1, рекордеры ниже всех', () => {
+  const s = scene();
+  assert.deepEqual(trackOrder(s.cams, false).map((c) => c.name), ['Рекордер', 'Основная', 'Петличка', 'Вставки', 'Пустая']);
+  const sync = runSync(s.cams);
+  const x7 = buildFcp7Xml(s.cams, sync, { name: 'T', rate: { num: 25, den: 1 }, width: 1920, height: 1080, materialOrder: false });
+  const seq = x7.slice(x7.indexOf('<sequence'));
+  const tracks = (tag: string) => [...new RegExp(`<${tag}>([\\s\\S]*?)</${tag}>`).exec(seq)![1].matchAll(/<track[ >][\s\S]*?<\/track>/g)]
+    .map((m) => [...new Set([...m[0].matchAll(/<name>([^<]+\.(?:MP4|WAV))<\/name>/g)].map((n) => n[1]))].join(','));
+  // Снизу вверх (V1 -> V2): «Основная», затем «Вставки».
+  assert.deepEqual(tracks('video'), ['MAIN1.MP4', 'SIDE1.MP4,SIDE2.MP4']);
+  // Звук A1=V1 («Основная»), затем «Вставки», а рекордеры ниже источников видео+звук (в своём порядке: Рекордер, Петличка).
+  const audio = tracks('audio');
+  const first = (name: string) => audio.findIndex((t) => t.includes(name));
+  assert.ok(first('MAIN1.MP4') < first('SIDE1.MP4') && first('SIDE1.MP4') < first('REC.WAV') && first('REC.WAV') < first('LAV.WAV'), audio.join(' | '));
 });

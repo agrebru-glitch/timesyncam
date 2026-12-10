@@ -28,6 +28,7 @@ export interface Toast {
   id: number;
   text: string;
   revealPath?: string;
+  supportLabel?: string;
 }
 
 export interface State {
@@ -50,6 +51,8 @@ export interface State {
   update: { version: string } | null; // вышла новая версия — показываем окошко со ссылкой
   syncMode: SyncMode;
   syncMenuOpen: boolean;
+  materialOrder: boolean; // дорожки по количеству материала (выбор в окне перед синхронизацией)
+  orderAsk: SyncMode | null; // открыто окно «Расставить источники по продолжительности?» — режим, выбранный в меню
   audioRun: { done: number; total: number; frac: number } | null; // идёт сверка по звуку; frac — доля работы, только растёт
   audio: AudioSyncResult | null;
   controlFrames: Record<string, ControlFrame>; // по клипу — где отмечен контрольный кадр
@@ -126,6 +129,8 @@ export const initialState: State = {
   update: null,
   syncMode: 'audio',
   syncMenuOpen: false,
+  materialOrder: true,
+  orderAsk: null,
   audioRun: null,
   audio: null,
   controlFrames: {},
@@ -163,6 +168,8 @@ export type Action =
   | { type: 'exclude-clips'; cameraId: string; clipIds: string[] }
   | { type: 'restore-clips'; cameraId: string }
   | { type: 'synced'; result: SyncResult; fit: boolean }
+  | { type: 'order-ask'; mode: SyncMode | null }
+  | { type: 'material-order'; on: boolean }
   | { type: 'tab'; tab: Tab; faqAnchor?: string | null }
   | { type: 'view-mode'; mode: 'multi' | 'single'; cameraId?: string }
   | { type: 'select-clip'; clipId: string | null }
@@ -170,7 +177,7 @@ export type Action =
   | { type: 'play'; playing: boolean }
   | { type: 'viewport'; viewport: Viewport }
   | { type: 'export-open'; open: boolean }
-  | { type: 'toast'; text: string; revealPath?: string }
+  | ({ type: 'toast' } & Omit<Toast, 'id'>)
   | { type: 'toast-dismiss'; id: number }
   | { type: 'tools'; tools: { ffprobe: boolean; ffmpeg: boolean } }
   | { type: 'update'; update: { version: string } | null }
@@ -339,7 +346,7 @@ export function reducer(state: State, a: Action): State {
       return { ...state, exportOpen: a.open, exportHint: a.open ? false : state.exportHint };
     case 'toast':
       toastSeq += 1;
-      return { ...state, toasts: [...state.toasts.slice(-2), { id: toastSeq, text: a.text, revealPath: a.revealPath }] };
+      return { ...state, toasts: [...state.toasts.slice(-2), { id: toastSeq, text: a.text, revealPath: a.revealPath, supportLabel: a.supportLabel }] };
     case 'toast-dismiss':
       return { ...state, toasts: state.toasts.filter((t) => t.id !== a.id) };
     case 'tools':
@@ -348,6 +355,10 @@ export function reducer(state: State, a: Action): State {
       return { ...state, update: a.update };
     case 'sync-menu':
       return { ...state, syncMenuOpen: a.open };
+    case 'order-ask':
+      return { ...state, orderAsk: a.mode, syncMenuOpen: false };
+    case 'material-order':
+      return { ...state, materialOrder: a.on };
     case 'sync-mode':
       return { ...state, syncMode: a.mode };
     case 'audio-start':

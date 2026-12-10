@@ -9,6 +9,7 @@ test('Длительность словами: округление не даё�
   assert.equal(formatDurationHuman(3599.7), '1 ч');
   assert.equal(formatDurationHuman(185), '3 мин 5 с');
   assert.equal(formatDurationHuman(-0.4), '0,4 с');
+  assert.equal(formatDurationHuman(0.028), '28 мс');
 });
 
 test('Линейка: при сильном приближении каждое пятое деление крупное до самого края', () => {

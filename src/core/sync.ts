@@ -171,10 +171,23 @@ function stretchedCopy(copy: ClipMeta, orig: ClipMeta): boolean {
 // длина и одно имя до номера дорожки — это одна запись в нескольких файлах, а не наложение: каждая встаёт на свою
 // дорожку, без ошибки.
 const TRACK_TAIL = /([_-](tr[\p{L}\p{N}]*|lr|ms|mic|[lr]|ch?\d{1,2}|\d{1,2})|s\d{1,2})$/iu;
-// Номер дорожки рекордера в имени файла: «Tr2», «S4», «TrLR», «2» — для подписи строки канала; null — не дорожка.
+// Резервная копия той же записи: Zoom H4n, H5, H6 пишут рядом с ZOOM0001.WAV файл ZOOM0001_BU.WAV на 12 дБ тише —
+// с той же меткой времени до сэмпла и той же длиной. Это одна запись, а не наложение.
+const BACKUP_TAIL = /[_-]bu$/iu;
+// Номер дорожки рекордера в имени файла: «Tr2», «S4», «TrLR», «2», «BU» — для подписи строки канала; null — не дорожка.
 export function trackTail(name: string): string | null {
-  const m = TRACK_TAIL.exec(name.replace(/\.[^.]+$/, ''));
+  const stem = name.replace(/\.[^.]+$/, '');
+  if (BACKUP_TAIL.test(stem)) return 'BU';
+  const m = TRACK_TAIL.exec(stem);
   return m ? m[0].replace(/^[_-]/, '') : null;
+}
+// Порядок строк каналов одного дубля: основная запись и первые каналы выше, резерв — ниже всех.
+export function twinRank(name: string): number {
+  const tail = trackTail(name);
+  if (tail === null) return 0;
+  if (tail === 'BU') return 1000;
+  const n = /\d+/.exec(tail);
+  return n ? Number(n[0]) : /^(l|tr?l)$/i.test(tail) ? 1 : /^(r|tr?r)$/i.test(tail) ? 2 : 50;
 }
 
 export function isTrackTwin(a: ClipMeta, b: ClipMeta): boolean {
@@ -190,6 +203,8 @@ export function isTrackTwin(a: ClipMeta, b: ClipMeta): boolean {
       : !!a.clock && !!b.clock && Math.abs(a.clock.epochSec - b.clock.epochSec) <= 1;
   if (!sameStart) return false;
   const stem = (n: string) => n.replace(/\.[^.]+$/, '');
+  const backup = (x: string, y: string) => BACKUP_TAIL.test(x) && x.slice(0, -3).toLowerCase() === y.toLowerCase();
+  if (backup(stem(a.name), stem(b.name)) || backup(stem(b.name), stem(a.name))) return true;
   const ta = TRACK_TAIL.exec(stem(a.name));
   const tb = TRACK_TAIL.exec(stem(b.name));
   if (!ta || !tb || ta[0].toLowerCase() === tb[0].toLowerCase()) return false;
@@ -267,9 +282,14 @@ function syncCamera(
   dateShift = 0,
 ): CameraOutcome {
   const issues: Issue[] = [];
+  const excluded = new Set(cam.excludedClipIds);
   const own = activeClips(cam, copies).filter((c) => !strays.has(copyKey(cam.id, c.id)));
-  const settle = settleDropFrame(own, tzMin);
+  // Модель времени должна остаться той, на которой делалась сверка. Убранные после неё клипы
+  // узнаём по сохранённой поправке; исключённые заранее по-прежнему не участвуют в модели.
+  const referenceOwn = cam.clips.filter((c) => (!excluded.has(c.id) || corrections[c.id] !== undefined) && !copies?.has(copyKey(cam.id, c.id)) && !strays.has(copyKey(cam.id, c.id)));
+  const settle = settleDropFrame(referenceOwn, tzMin);
   const clips = own.map(settle);
+  const referenceClips = referenceOwn.map(settle);
   const sync: CameraSync = {
     cameraId: cam.id,
     timeSource: null,
@@ -318,7 +338,7 @@ function syncCamera(
     }));
   }
 
-  const timed = clips.filter((c) => c.clock);
+  const timed = referenceClips.filter((c) => c.clock);
   // Замедленные и ускоренные клипы не участвуют в оценке тайм-кода: камеры ведут его в S&Q по-разному.
   const tcClips = timed.filter((c) => c.tc && !c.captureFps);
   const specialTc = timed.filter((c) => c.tc && c.captureFps);
@@ -338,7 +358,7 @@ function syncCamera(
       : clusterOffsets(offsets);
     main = groups[0];
     sync.timecodeVsClockSec = main.center;
-    sync.recRun = !fileClocks && isRecRun(clips);
+    sync.recRun = !fileClocks && isRecRun(referenceClips);
     const tooScattered = groups.length > Math.max(3, tcClips.length * 0.3);
 
     if (cam.timecodeTrust === 'absolute') {
@@ -429,7 +449,15 @@ function syncCamera(
   // Поэтому и здесь они прибавляются к месту после той же подвижки, а сам клип, поставленный по звуку, дальше
   // не двигается. Иначе петличка, чьи файлы по часам наползали на 0,12 с, уезжала на 0,12 с за каждый файл.
   if (raw.some((r) => r.heard)) {
-    const order = [...raw].sort((a, b) => a.start - b.start);
+    // Если клип убрали уже после сверки, его поправка осталась в audio.corrections. Он больше не попадает
+    // на таймлинию, но обязан остаться в опорной раскладке: иначе удаление меняет базу и молча двигает соседей.
+    // У клипа, исключённого до сверки, поправки нет — он в эту базу не входит, как и в исходный coarse-прогон.
+    const excluded = new Set(cam.excludedClipIds);
+    const reference = cam.clips.filter((c) => excluded.has(c.id) && corrections[c.id] !== undefined).flatMap((c) => {
+      const at = place(settle(c));
+      return at ? [{ clip: c, start: at.start + cam.manualShiftSec + dateShift, method: at.method, segment: at.segment, heard: false }] : [];
+    });
+    const order = [...raw, ...reference].sort((a, b) => a.start - b.start);
     const lastEnd = new Map<number, number>();
     for (const r of order) {
       const key = r.segment ?? -1;
@@ -457,7 +485,9 @@ function syncCamera(
   // Дорожки. Реальное время записи одной камеры не может пересекаться — это ошибка данных.
   // А вот замедленный клип в монтажке длиннее, чем шла запись, и может залезть на следующий:
   // такой клип просто уходит на соседнюю дорожку камеры, без предупреждений.
-  raw.sort((a, b) => a.start - b.start);
+  // Каналы одного дубля начинаются вместе: основная запись — первой, резерв — последним, чтобы строки каналов
+  // не чередовались от дубля к дублю (у тестера резерв первого дубля шёл первой строкой, а второго — второй).
+  raw.sort((a, b) => (Math.abs(a.start - b.start) < 0.01 && isTrackTwin(a.clip, b.clip) ? twinRank(a.clip.name) - twinRank(b.clip.name) : a.start - b.start));
   // Отрезки тайм-кода, идущие одновременно, — разные камеры в одной папке (три камеры с одной карты, как «Cam 33»
   // у тестера): их клипы не накладываются по ошибке, а снимают параллельно. Каждый отрезок держит свою дорожку —
   // так камера не скачет по дорожкам, а клип после смены карты (тот же тайм-код) встаёт на дорожку своей камеры.
@@ -501,7 +531,8 @@ function syncCamera(
     const slack = drifting ? DRIFT_OVERLAP : 0.02;
     let lane = own !== undefined && laneEnds[own] <= start + slack ? own : laneEnds.findIndex((e) => e <= start + slack);
     if (lane === -1) lane = laneEnds.length;
-    if (!guest && r.segment !== undefined) laneOfSegment.set(segKey, lane);
+    // Строка отрезка — строка его основной записи: другой канал дубля её не перехватывает.
+    if (!guest && !twin && r.segment !== undefined) laneOfSegment.set(segKey, lane);
     const end = start + r.clip.durationSec;
     laneEnds[lane] = end;
     if (!guest && start + r.clip.recordedSec > lastRecordedEnd) lastBySegment.set(segKey, { end: start + r.clip.recordedSec, clip: r.clip });
@@ -904,15 +935,21 @@ export function runSync(cameras: Camera[], corrections: Record<string, number> =
       }
     }
 
-    const reference = withRange.filter((s) => s.timeSource === 'timecode');
+    // BWF целыми секундами у рекордера — его часы, округлённые до секунды, а не тайм-код: точным его не называем
+    // (у тестера Zoom H5 стоял в списке «точный тайм-код есть у камер», хотя его часы ушли на 2 минуты).
+    const realTc = (s: CameraSync) => {
+      const cam = cameras.find((c) => c.id === s.cameraId);
+      return s.timeSource === 'timecode' && !(cam && cam.clips.length && cam.clips.every((c) => !c.hasVideo && c.tc?.source === 'bwf' && Math.abs(c.tc.seconds - Math.round(c.tc.seconds)) < 1e-6));
+    };
+    const reference = withRange.filter(realTc);
     for (const s of withRange) {
-      if (s.timeSource === 'timecode' || reference.length === 0 || heardCameras.has(s.cameraId)) continue;
+      if (realTc(s) || reference.length === 0 || heardCameras.has(s.cameraId)) continue;
       const cam = cameras.find((c) => c.id === s.cameraId)!;
       issues.push(issue({
         severity: 'info',
         cameraId: cam.id,
         title: `«${cam.name}» выровнена по своим часам`,
-        details: `Точный тайм-код есть у камер: ${reference.map((r) => cameras.find((c) => c.id === r.cameraId)!.name).join(', ')}. Часы «${cam.name}» могут расходиться с ними на секунды — проверьте по хлопку и при необходимости сдвиньте камеру${cam.manualShiftSec ? ` (сейчас сдвиг ${formatShift(cam.manualShiftSec)})` : ''}.`,
+        details: `Точный тайм-код есть у камер: ${reference.map((r) => cameras.find((c) => c.id === r.cameraId)!.name).join(', ')}. Звук не подтвердил её место, а часы «${cam.name}» могут расходиться с ними на секунды и минуты — проверьте по хлопку и при необходимости сдвиньте камеру${cam.manualShiftSec ? ` (сейчас сдвиг ${formatShift(cam.manualShiftSec)})` : ''}.`,
         actions: [{ kind: 'open-faq', anchor: 'manual-sync' }],
       }));
     }

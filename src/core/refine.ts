@@ -77,6 +77,8 @@ const TWIN_SIGMA = 0.00002; // дорожки одного дубля — сэм
 const BREAK = 0.025;
 const DRIFT_EFFECT = 0.015; // ход часов, сдвигающий края записи больше чем на 15 мс, стоит выравнивать
 const SPLIT_SIZES = [2 ** 31, 2 ** 32]; // рекордеры режут длинную запись на файлы по 2 и 4 ГБ
+// Файл, на котором рекордер разрезал длинную запись по размеру: следующий файл продолжает её без паузы.
+export const cutBySize = (c: ClipMeta) => !c.hasVideo && SPLIT_SIZES.some((s) => c.sizeBytes <= s && c.sizeBytes >= s * 0.995);
 
 type LinkKind = keyof typeof LINK;
 type Log = (line: string) => void;
@@ -91,6 +93,8 @@ interface Item {
   feat: Features | null;
   coarse: Features | null;
   channel: number;
+  // Второй канал записи, если он местами несёт другой звук: пара пробует его, если по основному окна не сошлись.
+  alt: { feat: Features; coarse: Features; channel: number } | null;
   segment: number | undefined;
   lane: number;
 }
@@ -121,11 +125,23 @@ export interface RefineInput {
   tick?: () => void;
 }
 
+export interface RefinePoint {
+  cameraId: string;
+  clipId: string;
+  refCameraId: string;
+  refClipId: string;
+  at: number; // время на итоговой таймлинии, секунды
+  score: number;
+  fine: boolean;
+}
+
 export interface RefineResult {
   corrections: Record<string, number>;
   drift: DriftEstimate[];
   issues: Issue[];
-  measured: Set<string>; // клипы, место которых подтвердил звук
+  measured: Set<string>; // клипы, для которых есть использованные звуковые измерения
+  confirmed: Set<string>; // измерения согласны с итоговым местом клипа, а не только участвовали в расчёте
+  points: RefinePoint[]; // согласные звуковые точки уточнения для отображения прицеливания
   accuracy: Record<string, number>; // погрешность места клипа, секунды (без расстояния до сцены)
   deviceAccuracy: Map<string, number>; // типичная погрешность клипов устройства
 }
@@ -338,6 +354,7 @@ export async function refineClips(input: RefineInput): Promise<RefineResult> {
       feat,
       coarse: feat ? poolFeatures(feat, PASSES[0].pool) : null,
       channel: a?.channel ?? 0,
+      alt: feat && a?.alt ? { feat: a.alt.feat, coarse: poolFeatures(a.alt.feat, PASSES[0].pool), channel: a.alt.channel } : null,
       segment: p.segment,
       lane: p.lane,
     });
@@ -361,7 +378,7 @@ export async function refineClips(input: RefineInput): Promise<RefineResult> {
   }
 
   // Связи соседних клипов одного устройства.
-  const splitFile = (a: Item, gap: number) => !a.clip.hasVideo && Math.abs(gap) <= 1.5 && SPLIT_SIZES.some((s) => a.clip.sizeBytes <= s && a.clip.sizeBytes >= s * 0.995);
+  const splitFile = (a: Item, gap: number) => Math.abs(gap) <= 1.5 && cutBySize(a.clip);
   const links: Row[] = [];
   const continued = new Set<string>(); // продолжения разрезанной записи: их место задаёт конец предыдущего файла
   for (const [device, list] of devices) {
@@ -473,25 +490,24 @@ export async function refineClips(input: RefineInput): Promise<RefineResult> {
       pairs.push([c, d]);
     }
   }
+  const pairKey = (a: Item, b: Item) => (a.id < b.id ? `${a.id}|${b.id}` : `${b.id}|${a.id}`);
+  const pairChannel = new Map<string, Map<string, number>>(); // пары, сошедшиеся по запасному каналу: канал каждого клипа
   const measure = (pass: (typeof PASSES)[number]): Row[] => {
     const out: Row[] = [];
     const R = FEAT_RATE / pass.pool;
     const M = Math.round(pass.search * R);
     let tried = 0;
-    for (const [c, d] of pairs) {
+    // Окна одной пары по заданным отпечаткам: согласные замеры или пусто.
+    const measureOne = (c: Item, d: Item, fc: Features, fd: Features): Row[] => {
       const sc = startOf(c);
       const sd = startOf(d);
       const rc = rateOf(c);
       const rd = rateOf(d);
       const t0 = Math.max(sc, sd);
       const t1 = Math.min(sc + c.length * rc, sd + d.length * rd);
-      if (t1 - t0 < MIN_OVERLAP) continue;
-      tried++;
       const W = Math.min(pass.win, t1 - t0);
       const n = Math.max(1, Math.min(pass.maxWindows, Math.floor((t1 - t0 - W) / STEP) + 1));
       const step = n > 1 ? (t1 - t0 - W) / (n - 1) : 0;
-      const fc = pass.pool > 1 ? c.coarse! : c.feat!;
-      const fd = pass.pool > 1 ? d.coarse! : d.feat!;
       const got: { row: Row; T: number; dev: number }[] = [];
       for (let k = 0; k < n; k++) {
         const T = t0 + k * step;
@@ -507,7 +523,7 @@ export async function refineClips(input: RefineInput): Promise<RefineResult> {
         const ud = (j0 + M + m.lag) / R;
         got.push({ row: measureRow(c, d, i0 / R, ud, m.echo >= ECHO_COARSE ? 4 * pass.sigma : pass.sigma, 'meas', m.score), T, dev: ud - q / R });
       }
-      if (!got.length) continue;
+      if (!got.length) return [];
       // Согласие окон пары: ложный пик далёк от остальных. Ход часов даёт наклон — сравниваем с прямой.
       let line = (_T: number) => median(got.map((g) => g.dev));
       if (got.length >= 3) {
@@ -519,7 +535,31 @@ export async function refineClips(input: RefineInput): Promise<RefineResult> {
       }
       const kept = got.filter((g) => Math.abs(g.dev - line(g.T)) <= pass.consistency);
       const short = n <= 2 && kept.length === n && kept.some((g) => g.row.score! >= 0.25);
-      if (kept.length >= 2 || short) out.push(...kept.map((g) => g.row));
+      return kept.length >= 2 || short ? kept.map((g) => g.row) : [];
+    };
+    const view = (it: Item, alt: boolean) => (alt && it.alt ? (pass.pool > 1 ? it.alt.coarse : it.alt.feat) : pass.pool > 1 ? it.coarse! : it.feat!);
+    for (const [c, d] of pairs) {
+      const t0 = Math.max(startOf(c), startOf(d));
+      const t1 = Math.min(startOf(c) + c.length * rateOf(c), startOf(d) + d.length * rateOf(d));
+      if (t1 - t0 < MIN_OVERLAP) continue;
+      tried++;
+      let got = measureOne(c, d, view(c, false), view(d, false));
+      // Канал пары меняется, только если проход что-то нашёл: несошедшийся проход оставляет замер прошлого — и его канал.
+      if (got.length) pairChannel.delete(pairKey(c, d));
+      // По основным каналам окна не сошлись — по запасному второму каналу (см. Item.alt); канал пары запоминается
+      // для точной сверки по волне. Попыток несколько, поэтому нужно не меньше трёх согласных окон.
+      if (!got.length && (c.alt || d.alt)) {
+        for (const [x, y] of ([[true, false], [false, true], [true, true]] as const).filter(([x, y]) => (!x || c.alt) && (!y || d.alt))) {
+          const alt = measureOne(c, d, view(c, x), view(d, y));
+          if (alt.length >= 3) {
+            got = alt;
+            pairChannel.set(pairKey(c, d), new Map([[c.id, x ? c.alt!.channel : c.channel], [d.id, y ? d.alt!.channel : d.channel]]));
+            log(`уточнение по запасному каналу: ${c.clip.name}${x ? ' (второй канал)' : ''} — ${d.clip.name}${y ? ' (второй канал)' : ''}, окон ${alt.length}, проход ±${pass.search} с`);
+            break;
+          }
+        }
+      }
+      out.push(...got);
     }
     log(`уточнение, проход ±${pass.search} с: пар ${tried}, окон ${out.length}`);
     return out;
@@ -553,7 +593,6 @@ export async function refineClips(input: RefineInput): Promise<RefineResult> {
   // удержана вопреки звуку, и сбой в 60–100 мс оказался бы за краем поиска.
   const freeStart = (it: Item) => it.start0 + (valFree.get(yKey(it)) ?? 0);
   const freeRate = (it: Item) => 1 + (valFree.get(pKey(it.device)) ?? 0) * 1e-6;
-  const pairKey = (a: Item, b: Item) => (a.id < b.id ? `${a.id}|${b.id}` : `${b.id}|${a.id}`);
   const pairScore = new Map<string, number>(); // лучший балл грубой сверки пары
   for (const r of rows) if (!r.out && r.pair) pairScore.set(pairKey(r.pair[0], r.pair[1]), Math.max(pairScore.get(pairKey(r.pair[0], r.pair[1])) ?? 0, r.score!));
   const jobs: { c: Item; d: Item; u: number; score: number }[] = [];
@@ -612,8 +651,8 @@ export async function refineClips(input: RefineInput): Promise<RefineResult> {
       return;
     }
     const [x, y] = await Promise.all([
-      input.samples(c.clip, from, FINE_LEN, c.channel),
-      input.samples(d.clip, dFrom, FINE_LEN + 2 * ECHO_SPAN, d.channel),
+      input.samples(c.clip, from, FINE_LEN, pairChannel.get(pairKey(c, d))?.get(c.id) ?? c.channel),
+      input.samples(d.clip, dFrom, FINE_LEN + 2 * ECHO_SPAN, pairChannel.get(pairKey(c, d))?.get(d.id) ?? d.channel),
     ]);
     if (!x || !y || x.length < FINE_SR * FINE_LEN * 0.9 || y.length < FINE_SR * FINE_LEN * 0.9) return;
     // Сдвиг ищется в ±20 мс от уточнённого места, соперник-отражение — в ±120 мс.
@@ -686,6 +725,39 @@ export async function refineClips(input: RefineInput): Promise<RefineResult> {
   // звук не выравнивается, — расхождение к краям записи. Само расстояние до сцены по звуку не видно: звук идёт
   // около 3 мс на метр, и камера вдали встаёт по звуку раньше своей картинки — это сюда не входит.
   const residualOf = (r: Row) => r.terms.reduce((s, tm) => s + tm.c * (val.get(tm.key) ?? 0), 0) - r.rhs;
+  // Само участие строки в решении ещё не подтверждает место: противоположные грубые замеры могут удержать
+  // клип на прежней догадке. Подтверждают его только строки, которые согласны с итогом в пределах своей точности.
+  const confirmed = new Set(measured);
+  for (const r of used) {
+    if (Math.abs(residualOf(r)) <= Math.max(KEEP_AGREE, 4 * r.sigma)) continue;
+    for (const it of r.pair!) confirmed.delete(it.id);
+  }
+  const points: RefinePoint[] = [];
+  for (const r of used) {
+    if (!r.pair || !r.at || Math.abs(residualOf(r)) > Math.max(KEEP_AGREE, 4 * r.sigma)) continue;
+    const [c, d] = r.pair;
+    const [uc, ud] = r.at;
+    const fine = r.kind === 'fine';
+    const score = r.score ?? 1;
+    points.push({
+      cameraId: c.device,
+      clipId: c.clip.id,
+      refCameraId: d.device,
+      refClipId: d.clip.id,
+      at: c.start0 + (val.get(yKey(c)) ?? 0) + uc * rateOf(c),
+      score,
+      fine,
+    });
+    points.push({
+      cameraId: d.device,
+      clipId: d.clip.id,
+      refCameraId: c.device,
+      refClipId: c.clip.id,
+      at: d.start0 + (val.get(yKey(d)) ?? 0) + ud * rateOf(d),
+      score,
+      fine,
+    });
+  }
   const freeCount = items.filter((it) => it.free).length + rated.size;
   const chi = used.reduce((s, r) => s + (residualOf(r) / r.sigma) ** 2, 0);
   const scale = Math.sqrt(Math.max(1, chi / Math.max(1, used.length - freeCount)));
@@ -869,5 +941,5 @@ export async function refineClips(input: RefineInput): Promise<RefineResult> {
       }));
     }
   }
-  return { corrections: out, drift, issues, measured, accuracy, deviceAccuracy };
+  return { corrections: out, drift, issues, measured, confirmed, points, accuracy, deviceAccuracy };
 }

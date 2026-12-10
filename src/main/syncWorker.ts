@@ -5,11 +5,20 @@ import { parentPort, workerData } from 'node:worker_threads';
 import { alignByAudio } from '../core/align.ts';
 import type { AudioJob } from '../core/audioSync.ts';
 import { audioFeatures, audioSamples, audioWholeFeatures, clipTiming } from './audio.ts';
-import { useToolPaths } from './ffmpeg.ts';
+import { killActiveTools, useToolPaths } from './ffmpeg.ts';
 
 useToolPaths(workerData.tools);
 
-parentPort!.on('message', async (job: AudioJob) => {
+let aborted = false;
+
+parentPort!.on('message', async (msg: AudioJob | { type: 'cancel' }) => {
+  if (msg && typeof msg === 'object' && 'type' in msg && msg.type === 'cancel') {
+    aborted = true;
+    killActiveTools();
+    return;
+  }
+  const job = msg as AudioJob;
+  aborted = false;
   try {
     const enabled = new Set(job.enabled);
     // Сверка всех дорожек со всеми: каждая пара — по всей длине записи, с проверкой по всей общей части.
@@ -24,10 +33,11 @@ parentPort!.on('message', async (job: AudioJob) => {
       pre: job.pre,
       fixed: new Set(job.fixed),
       controlClips: new Set(job.controlClips),
+      shouldAbort: () => aborted,
       onProgress: (done, total) => parentPort!.postMessage({ type: 'progress', done, total }),
     });
-    parentPort!.postMessage({ type: 'done', result });
+    if (!aborted) parentPort!.postMessage({ type: 'done', result });
   } catch (e) {
-    parentPort!.postMessage({ type: 'error', message: e instanceof Error ? e.message : String(e) });
+    if (!aborted) parentPort!.postMessage({ type: 'error', message: e instanceof Error ? e.message : String(e) });
   }
 });

@@ -16,6 +16,8 @@ export interface ExportOptions {
   // XML для DaVinci: звук — парами к видео (A1 — звук камеры на V1, дальше вверх по видео), рекордеры — ниже всех.
   // По умолчанию (Premiere) — сверху вниз от меньшего количества материала к большему, как на таймлинии программы.
   audioOrder?: 'video';
+  // Дорожки по количеству материала (как на таймлинии программы); false — в порядке добавления.
+  materialOrder?: boolean;
 }
 
 export interface TimelinePreset {
@@ -158,10 +160,15 @@ export function buildFcp7Xml(cameras: Camera[], result: SyncResult, opts: Export
   let clipCounter = 0;
   let fileCounter = 0;
 
-  // Порядок дорожек (core/trackOrder.ts): видео — у камеры с наибольшим количеством материала V1, выше — те, где его
-  // меньше; звук — сверху вниз от меньшего к большему, рекордеры — под звуком камер. Как на таймлинии программы.
-  const ordered = trackOrder(cameras);
-  for (const [camIdx, cam] of ordered.entries()) {
+  // Порядок дорожек (core/trackOrder.ts): при расстановке по материалу V1 — камера с наибольшим количеством материала,
+  // выше — те, где его меньше; без неё — от центра слоями: первая камера V1, вторая V2. Звук всегда совпадает с видео
+  // (A1 — звук V1, дальше вверх по видео), а источники только со звуком (рекордеры) — ниже всех.
+  const byMaterial = opts.materialOrder ?? true;
+  const ordered = trackOrder(cameras, byMaterial);
+  const withVideo = ordered.filter((cam) => result.placements.some((p) => p.cameraId === cam.id && clipsById.get(p.clipId)!.hasVideo));
+  const audioOnly = ordered.filter((cam) => !withVideo.includes(cam));
+  const videoOrder = byMaterial ? [...withVideo].reverse() : withVideo;
+  for (const cam of [...videoOrder, ...audioOnly]) {
     const camPlacements = result.placements.filter((p) => p.cameraId === cam.id).sort((a, b) => a.start - b.start);
     if (camPlacements.length === 0) continue;
     const lanes = Math.max(...camPlacements.map((p) => p.lane)) + 1;
@@ -182,29 +189,25 @@ export function buildFcp7Xml(cameras: Camera[], result: SyncResult, opts: Export
           if (clip.audioChannels < ch || (clip.hasVideo && opts.cameraAudio === false)) continue;
           aItems.push({ placement: p, clip, id: `clipitem-${++clipCounter}` });
         }
-        // Место дорожки в порядке для DaVinci: сначала камеры с видео — от нижней (V1) вверх, потом звук без видео.
-        const video = camPlacements.some((p) => clipsById.get(p.clipId)!.hasVideo);
-        const rank = video ? [0, -camIdx, audioTracks.length] : [1, camIdx, audioTracks.length];
-        if (aItems.length) audioTracks.push({ cameraName: cam.name, channel: ch, stereo: maxCh === 2, items: aItems, rank });
+        if (aItems.length) audioTracks.push({ cameraName: cam.name, channel: ch, stereo: maxCh === 2, items: aItems, rank: [] });
       }
     }
   }
 
-  // Видео собрано сверху вниз — в XML V1 самая нижняя дорожка.
-  videoTracks.reverse();
-  if (opts.audioOrder === 'video') audioTracks.sort((a, b) => a.rank[0] - b.rank[0] || a.rank[1] - b.rank[1] || a.rank[2] - b.rank[2]);
-
   // Связи видео и звука одного клипа, чтобы в монтажке они двигались вместе.
+  const linkKey = (clipId: string, lane: number) => `${clipId}\0${lane}`;
   const linksByClip = new Map<string, { id: string; mediatype: 'video' | 'audio'; track: number; index: number }[]>();
   videoTracks.forEach((t, ti) => t.items.forEach((it, ii) => {
-    const arr = linksByClip.get(it.clip.id + it.placement.lane) ?? [];
+    const k = linkKey(it.clip.id, it.placement.lane);
+    const arr = linksByClip.get(k) ?? [];
     arr.push({ id: it.id, mediatype: 'video', track: ti + 1, index: ii + 1 });
-    linksByClip.set(it.clip.id + it.placement.lane, arr);
+    linksByClip.set(k, arr);
   }));
   audioTracks.forEach((t, ti) => t.items.forEach((it, ii) => {
-    const arr = linksByClip.get(it.clip.id + it.placement.lane) ?? [];
+    const k = linkKey(it.clip.id, it.placement.lane);
+    const arr = linksByClip.get(k) ?? [];
     arr.push({ id: it.id, mediatype: 'audio', track: ti + 1, index: ii + 1 });
-    linksByClip.set(it.clip.id + it.placement.lane, arr);
+    linksByClip.set(k, arr);
   }));
 
   const fileXml = (clip: ClipMeta): string => {
@@ -263,7 +266,7 @@ export function buildFcp7Xml(cameras: Camera[], result: SyncResult, opts: Export
   const clipItemXml = (it: TrackItem, mediatype: 'video' | 'audio', channel = 1, stereo = false): string => {
     const start = toFrame(it.placement.start);
     const dur = it.frames ?? Math.max(1, Math.round(it.clip.durationSec * seqFps));
-    const links = (linksByClip.get(it.clip.id + it.placement.lane) ?? [])
+    const links = (linksByClip.get(linkKey(it.clip.id, it.placement.lane)) ?? [])
       .map((l) => `<link><linkclipref>${l.id}</linkclipref><mediatype>${l.mediatype}</mediatype><trackindex>${l.track}</trackindex><clipindex>${l.index}</clipindex><groupindex>1</groupindex></link>`)
       .join('');
     const source = mediatype === 'audio' ? `<sourcetrack><mediatype>audio</mediatype><trackindex>${channel}</trackindex></sourcetrack>` : '';

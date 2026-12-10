@@ -5,7 +5,7 @@ import { basename, dirname, extname, join, sep } from 'node:path';
 import { Readable } from 'node:stream';
 import { Worker } from 'node:worker_threads';
 import { AUDIO_EXT, collectPaths, scanPaths, VIDEO_EXT } from './scan.ts';
-import { grabFrame, toolPath, toolsAvailable } from './ffmpeg.ts';
+import { grabFrame, killActiveTools, toolPath, toolsAvailable } from './ffmpeg.ts';
 import { audioPreview, audioWaveform, clearAudioCaches } from './audio.ts';
 import type { AudioJob, AudioSyncResult } from '../core/audioSync.ts';
 import type { DriftJob, DriftRendered } from '../core/driftExport.ts';
@@ -25,6 +25,7 @@ const running = { scans: 0, report: false, drift: false };
 
 // Встроенный плеер получает доступ только к файлам, которые программа сама нашла при сканировании.
 const allowedMedia = new Set<string>();
+let projectGen = 0;
 
 protocol.registerSchemesAsPrivileged([
   { scheme: 'media', privileges: { stream: true, supportFetchAPI: true, bypassCSP: true, standard: true, secure: true } },
@@ -117,9 +118,17 @@ function createWindow(): void {
       message: 'Программа ещё работает',
       detail: `Сейчас идёт: ${what.join(', ')}. Если закрыть программу, работа прервётся и её придётся начать заново.`,
     });
-    if (r === 0) e.preventDefault();
-    else void driftWorker?.terminate();
+    if (r === 0) {
+      e.preventDefault();
+    } else {
+      killActiveTools();
+      void stopWorker(syncWorker);
+      void stopWorker(driftWorker);
+      syncWorker = null;
+      driftWorker = null;
+    }
   });
+  win.on('closed', () => { win = null; });
 
   if (devUrl) void win.loadURL(devUrl);
   else void win.loadFile(join(__dirname, '../renderer/index.html'));
@@ -133,6 +142,7 @@ function createWindow(): void {
         tab: process.env.SYNC_TAB,
         at: process.env.SYNC_PLAYHEAD,
         menu: process.env.SYNC_MENU === '1',
+        order: process.env.SYNC_MENU === 'order', // для снимка окна: открыть вопрос о порядке дорожек
         view: process.env.SYNC_VIEW,
         control: process.env.SYNC_CONTROL,
         mode: process.env.SYNC_MODE,
@@ -226,13 +236,16 @@ ipcMain.handle('dialog:pick-files', async () => {
 });
 
 ipcMain.handle('scan:paths', async (event, scanId: string, paths: string[]) => {
+  const gen = projectGen;
   running.scans += 1;
   const result = await scanPaths(paths, (done, total) => notify(event.sender, 'scan:progress', { scanId, done, total })).finally(() => {
     running.scans -= 1;
   });
-  for (const c of result.clips) {
-    allowedMedia.add(c.path);
-    if (c.proxyPath) allowedMedia.add(c.proxyPath);
+  if (gen === projectGen) {
+    for (const c of result.clips) {
+      allowedMedia.add(c.path);
+      if (c.proxyPath) allowedMedia.add(c.proxyPath);
+    }
   }
   return result;
 });
@@ -259,13 +272,19 @@ function workerFor(): Worker {
   const path = join(__dirname, 'syncWorker.cjs').replace(`app.asar${sep}`, `app.asar.unpacked${sep}`);
   const w = new Worker(path, { workerData: { tools: { ffmpeg: toolPath('ffmpeg'), ffprobe: toolPath('ffprobe') } } });
   w.on('message', (m: { type: 'progress'; done: number; total: number } | { type: 'done'; result: AudioSyncResult } | { type: 'error'; message: string }) => {
+    if (syncWorker !== w) return;
     if (m.type === 'progress') syncJob?.progress(m.done, m.total);
     else if (m.type === 'done') finishJob((j) => j.resolve(m.result));
     else finishJob((j) => j.reject(new Error(m.message)));
   });
-  w.on('error', (e: unknown) => finishJob((j) => j.reject(e instanceof Error ? e : new Error(String(e)))));
+  w.on('error', (e: unknown) => {
+    if (syncWorker !== w) return;
+    syncWorker = null;
+    finishJob((j) => j.reject(e instanceof Error ? e : new Error(String(e))));
+  });
   w.on('exit', () => {
-    if (syncWorker === w) syncWorker = null;
+    if (syncWorker !== w) return;
+    syncWorker = null;
     finishJob((j) => j.resolve(null));
   });
   syncWorker = w;
@@ -276,28 +295,52 @@ ipcMain.handle('sync:audio', (event, job: AudioJob) => {
   // Поток читает только файлы, которые пользователь сам добавил в программу.
   for (const cam of job.cameras) for (const c of cam.clips) if (!allowedMedia.has(c.path)) return null;
   if (syncJob) return null;
+  const worker = workerFor();
   return new Promise<AudioSyncResult | null>((resolve, reject) => {
     syncJob = { resolve, reject, progress: (done, total) => notify(event.sender, 'sync:progress', { done, total }) };
-    workerFor().postMessage(job);
+    try {
+      worker.postMessage(job);
+    } catch (e) {
+      syncJob = null;
+      reject(e);
+    }
   });
 });
+
+async function stopWorker(w: Worker | null): Promise<void> {
+  if (!w) return;
+  try {
+    w.postMessage({ type: 'cancel' });
+  } catch {
+    // поток уже завершается
+  }
+  await Promise.race([
+    new Promise<void>((r) => w.once('exit', () => r())),
+    new Promise<void>((r) => setTimeout(r, 80)),
+  ]);
+  await w.terminate().catch(() => undefined);
+}
 
 // Новый проект: всё, что программа прочитала, — из памяти, доступ плеера к файлам старого проекта закрыт.
 // Сами файлы не трогаются. Фоновый поток сверки помнит звук — он завершается, следующая сверка запустит новый.
 ipcMain.handle('app:clear', async () => {
-  const w = syncWorker;
+  projectGen += 1;
+  const sw = syncWorker;
+  const dw = driftWorker;
   syncWorker = null;
-  if (w) await w.terminate();
+  driftWorker = null;
   finishJob((j) => j.resolve(null));
   clearAudioCaches();
+  killActiveTools();
   allowedMedia.clear();
+  await Promise.all([stopWorker(sw), stopWorker(dw)]);
 });
 
 ipcMain.handle('sync:cancel', async () => {
   const w = syncWorker;
   syncWorker = null;
-  if (w) await w.terminate();
   finishJob((j) => j.resolve(null));
+  await stopWorker(w);
 });
 
 ipcMain.handle('qr:scan', async (_e, path: string, localSec: number, fps: number, width: number, height: number, durationSec: number) => {
@@ -319,6 +362,7 @@ ipcMain.handle('audio:preview', async (_e, path: string, startSec: number, durSe
 // Расширенный отчёт для разработчика — ZIP-архив: отчёт, звук клипов без видео, сведения о файлах и системе.
 // Проверочный запуск (SYNC_REPORT) пишет архив сразу по пути из переменной, без диалога.
 ipcMain.handle('report:extended', async (event, defaultName: string, clips: MaterialClip[], report: string) => {
+  if (running.report) return null;
   if (clips.some((c) => !allowedMedia.has(c.path))) return null;
   let out = process.env.SYNC_REPORT ?? null;
   if (!out) {
@@ -370,7 +414,7 @@ ipcMain.handle('export:write', async (_e, path: string, content: string) => {
   return path;
 });
 ipcMain.handle('drift:render', (event, target: string, jobs: DriftJob[]) => {
-  if (!exportTarget || target !== exportTarget) return null;
+  if (running.drift || !exportTarget || target !== exportTarget) return null;
   if (jobs.some((j) => !allowedMedia.has(j.path) || j.checks.some((c) => !allowedMedia.has(c.refPath)))) return null;
   // Имя копии — «Дорожка/файл.wav»: не глубже одной папки, без «..» и запрещённых знаков.
   const segment = (x: string) => x.replace(/[\\/:*?"<>|]/g, '_').replace(/^\.+/, '_').trim() || '_';

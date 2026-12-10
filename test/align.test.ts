@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { agreeingClocks, alignByAudio, chanceOfWindows } from '../src/core/align.ts';
+import { agreeingClocks, alignByAudio, chanceOfWindows, clockCompanies } from '../src/core/align.ts';
 import { runSync } from '../src/core/sync.ts';
 import type { Camera, ClipMeta } from '../src/core/types.ts';
 import { camera, clip, T16 } from './fixtures.ts';
@@ -63,13 +63,14 @@ test('Рекордер с датой 2010 года и тайм-кодом по �
 
 test('Запись, порезанная на куски встык, сверяется целиком: кусок без общего звука встаёт вместе с остальными', async () => {
   const truth = new Map<string, number>();
-  const cam = clip({ start: T16, tcSeconds: tcOf(T16), durationSec: 900, recordedSec: 900 });
+  const cam = clip({ start: T16, tcSeconds: tcOf(T16), durationSec: 5500, recordedSec: 5500 });
   truth.set(cam.id, T16);
-  // Петличка: три куска по 300 с, время только из имени файла (часы на 3 с вперёд). Средний кусок — «в другом помещении».
+  // Петличка режет запись на файлы по 30 минут (1800,2 с, как DJI); время только из имени файла (часы на 3 с вперёд).
+  // Средний кусок — «в другом помещении». Перезапуск, а не разрез, склеивать нельзя — см. тесты петлички с перезапусками.
   const lav = [0, 1, 2].map((k) => {
-    const c = clip({ start: T16 + 20 + 3 + k * 300, durationSec: 300, recordedSec: 300, hasVideo: false, rate: null, width: null, height: null });
+    const c = clip({ start: T16 + 20 + 3 + k * 1800.2, durationSec: 1800.2, recordedSec: 1800.2, hasVideo: false, rate: null, width: null, height: null });
     Object.assign(c, { clock: { ...c.clock!, source: 'filename' } });
-    truth.set(c.id, T16 + 20 + k * 300);
+    truth.set(c.id, T16 + 20 + k * 1800.2);
     return c;
   });
   const cams = [camera('Камера', [cam]), camera('Петличка', lav)];
@@ -302,7 +303,9 @@ test('Уточнение: BWF-время рекордера — целые се�
   const cams = [camera('A', [a]), camera('Zoom', [z1, z2])];
   const result = await alignByAudio(cams, runSync(cams), fakeAudio(truth), opts);
   for (const [id, e] of errors(cams, result.corrections, truth)) assert.ok(Math.abs(e) < 0.002, `${id}: ${(e * 1000).toFixed(2)} мс`);
-  assert.ok(result.issues.some((i) => i.cameraId === 'Zoom' && /целыми секундами/.test(i.title)), result.issues.map((i) => i.title).join('; '));
+  // Каждый файл рекордера теперь ищется по звуку сам: округлённые секунды BWF его места уже не задают, и сообщать о них
+  // нечего — главное, что оба файла стоят точно.
+  assert.ok(!result.issues.some((i) => i.cameraId === 'Zoom' && i.severity !== 'info'), result.issues.map((i) => i.title).join('; '));
 });
 
 test('Ход часов в пределах кадра не выравнивается и не тревожит сообщениями', async () => {
@@ -516,7 +519,7 @@ test('Запись без общего звука с камерой по вер�
 });
 
 // Устройство с двумя записями: первая слышит зал хорошо, вторая — едва. Часы у обеих одни, ошибка на 40 с.
-function secondPassScene(gain: number) {
+function secondPassScene(gain: number, shortDuration = 900) {
   const bursts = (seed: number, gap: [number, number], amp: [number, number]): Burst[] => {
     const r = rng(seed);
     const out: Burst[] = [];
@@ -530,7 +533,7 @@ function secondPassScene(gain: number) {
   const cam = clip({ start: T16, durationSec: 2200, recordedSec: 2200 });
   const audioClip = (at: number, dur: number) => clip({ start: Math.floor(at + 40), durationSec: dur, recordedSec: dur, hasVideo: false, rate: null, width: 0, height: 0 });
   const m1 = audioClip(T16 + 30, 900);
-  const m2 = audioClip(T16 + 1100, 900);
+  const m2 = audioClip(T16 + 1100, shortDuration);
   const truth = new Map([[cam.id, T16], [m1.id, T16 + 30], [m2.id, T16 + 1100]]);
   const gen = (c: ClipMeta, start: number, dur: number, sr: number) => {
     const len = Math.min(dur, c.durationSec - start);
@@ -556,7 +559,7 @@ test('Второй проход: слабая запись устройства 
   const { cams, truth, audio, m2 } = secondPassScene(0.12);
   const result = await alignByAudio(cams, runSync(cams), audio, opts);
   const log = (result.log ?? []).filter((l) => /второй проход|кусок встал/.test(l)).join(' | ');
-  assert.match(log, /кусок встал/, log);
+  assert.match(log, /кусок встал|совпал с независимой раскладкой/, log);
   const errs = errors(cams, result.corrections, truth);
   assert.ok(Math.abs(errs.get(m2.id)!) < 0.05, `${(errs.get(m2.id)! * 1000).toFixed(0)} мс; ${log}`);
 });
@@ -565,4 +568,252 @@ test('Второй проход: без общего звука запись н�
   const { cams, audio } = secondPassScene(0);
   const result = await alignByAudio(cams, runSync(cams), audio, opts);
   assert.ok(!(result.log ?? []).some((l) => /кусок встал/.test(l)), (result.log ?? []).filter((l) => /второй проход/.test(l)).join(' | '));
+});
+
+test('Второй проход: короткая запись со слабым общим звуком получает три независимых окна', async () => {
+  const { cams, truth, audio, m2 } = secondPassScene(0.18, 100);
+  const result = await alignByAudio(cams, runSync(cams), audio, opts);
+  const log = (result.log ?? []).filter((l) => /второй проход|кусок встал/.test(l)).join(' | ');
+  assert.match(log, /окон 3, согласных 3.*\|.*(?:кусок встал|совпал с независимой раскладкой)/, log);
+  const errs = errors(cams, result.corrections, truth);
+  assert.ok(Math.abs(errs.get(m2.id)!) < 0.05, `${(errs.get(m2.id)! * 1000).toFixed(0)} мс; ${log}`);
+});
+
+test('Второй проход: короткая запись с чужим звуком не встаёт по случайным пикам', async () => {
+  const { cams, audio, m2 } = secondPassScene(0, 100);
+  const result = await alignByAudio(cams, runSync(cams), audio, opts);
+  const log = (result.log ?? []).filter((l) => /второй проход/.test(l)).join(' | ');
+  assert.ok(!/кусок встал/.test(log), log);
+  assert.ok(result.unsure?.[m2.id], 'клип без общего звука должен остаться помеченным');
+});
+
+// Отзыв тестера 15.11.2026. У Zoom H5 звук второго и третьего файлов стоял на 74,5 с раньше их меток BWF
+// относительно первого: метки — часы рекордера, а между файлами их взаимному месту верить нельзя. Жёсткий кусок по
+// меткам уводил половину записей на 74 с. Каждый файл рекордера ищется сам.
+test('Метки файлов Zoom расходятся со звуком на 74 с: каждый файл встаёт по звуку на своё место', async () => {
+  const truth = new Map<string, number>();
+  const a = clip({ start: T16, tcSeconds: tcOf(T16), durationSec: 3000, recordedSec: 3000 });
+  truth.set(a.id, T16);
+  const rec = (real: number, dur: number, stampLate: number) => {
+    const stamp = Math.floor(real + 117 + stampLate);
+    const c = clip({ start: stamp, tcSeconds: tcOf(stamp), durationSec: dur, recordedSec: dur, hasVideo: false, rate: null, width: null, height: null });
+    Object.assign(c, { tc: { ...c.tc!, source: 'bwf' } });
+    truth.set(c.id, real);
+    return c;
+  };
+  const z = [rec(T16 + 30.37, 800, 0), rec(T16 + 832.6, 500, 74.5), rec(T16 + 1333.9, 1400, 74.5)];
+  const cams = [camera('A', [a]), camera('Zoom', z)];
+  const result = await alignByAudio(cams, runSync(cams), fakeAudio(truth), opts);
+  for (const [id, e] of errors(cams, result.corrections, truth)) assert.ok(Math.abs(e) < 0.002, `${id}: ${(e * 1000).toFixed(2)} мс`);
+  // Скачок времени в файлах объяснён, а не спрятан.
+  // Главная компания — самая подтверждённая, при равенстве — самая длинная (здесь второй и третий файлы); назван первый.
+  const jump = result.issues.find((i) => i.cameraId === 'Zoom' && /время в файлах расходится со звуком на 1 мин 1[45] с/.test(i.title));
+  assert.ok(jump && jump.details!.startsWith(z[0].name), result.issues.map((i) => i.title).join('; '));
+});
+
+// Петлички тестера писали отдельными записями с паузами 0,3–1 с, а даты файлов ошибались на ±0,5 с. Склеенные встык,
+// записи к концу расходились с камерой на секунду. Каждая запись встаёт по звуку сама — до долей миллисекунды.
+test('Петличка с перезапусками: паузы меньше секунды и неточные даты файлов — каждая запись на своём месте', async () => {
+  const truth = new Map<string, number>();
+  const cam = clip({ start: T16, tcSeconds: tcOf(T16), durationSec: 1500, recordedSec: 1500 });
+  truth.set(cam.id, T16);
+  const starts = [T16 + 40, T16 + 340.4, T16 + 641.3, T16 + 941.6];
+  const dateErr = [0, 0.9, -0.3, 0.6];
+  const lav = starts.map((real, k) => {
+    const c = clip({ start: real + 264.6 + dateErr[k], durationSec: 300, recordedSec: 300, hasVideo: false, rate: null, width: null, height: null, audioChannels: 1 });
+    Object.assign(c, { clock: { ...c.clock!, source: 'file', precisionSec: 0.01 }, name: `LAV_000${k}.wav` });
+    truth.set(c.id, real);
+    return c;
+  });
+  const cams = [camera('Камера', [cam]), camera('Петличка', lav)];
+  const result = await alignByAudio(cams, runSync(cams), fakeAudio(truth), opts);
+  for (const [id, e] of errors(cams, result.corrections, truth)) assert.ok(Math.abs(e) < 0.002, `${id}: ${(e * 1000).toFixed(2)} мс`);
+  assert.ok(!Object.keys(result.unsure ?? {}).length, JSON.stringify(result.unsure));
+});
+
+// Как у тестера: камера с перерывом слышит зал слабо поверх своего шума, петличка пишет отдельными записями с паузами
+// меньше секунды и датами файлов ±0,5 с. Раньше записи склеивались встык — и ни одна не находилась (мимо на 264 с).
+// Требование надёжности: каждая запись либо на своём месте, либо помечена пунктиром — тихо мимо не стоит ни одна.
+test('Петличка с перезапусками при слабом звуке камеры: записи на местах, а не найденная — с пометкой, не тихо мимо', async () => {
+  const bursts = (seed: number, gap: [number, number], amp: [number, number]): Burst[] => {
+    const r = rng(seed); const out: Burst[] = [];
+    for (let t = T16 - 100; t < T16 + 2000; t += gap[0] + r() * (gap[1] - gap[0])) out.push({ t, amp: amp[0] + r() * (amp[1] - amp[0]), freqs: Array.from({ length: 6 }, () => 300 + r() * 5500), phases: Array.from({ length: 6 }, () => r() * Math.PI * 2) });
+    return out;
+  };
+  const hall = bursts(61, [0.3, 1.6], [0.3, 0.9]);
+  const near = bursts(67, [0.1, 0.5], [0.5, 1.1]);
+  const truth = new Map<string, number>();
+  const c1 = clip({ start: T16 + 100, tcSeconds: tcOf(T16 + 100), durationSec: 500, recordedSec: 500 });
+  const c2 = clip({ start: T16 + 850, tcSeconds: tcOf(T16 + 850), durationSec: 550, recordedSec: 550 });
+  truth.set(c1.id, T16 + 100); truth.set(c2.id, T16 + 850);
+  const starts = [T16 + 40, T16 + 340.4, T16 + 641.3, T16 + 941.6];
+  const dateErr = [0, 0.9, -0.3, 0.6];
+  const lav = starts.map((real, k) => {
+    const c = clip({ start: real + 264.6 + dateErr[k], durationSec: 300, recordedSec: 300, hasVideo: false, rate: null, width: null, height: null, audioChannels: 1 });
+    Object.assign(c, { clock: { ...c.clock!, source: 'file', precisionSec: 0.01 }, name: `LAV_000${k}.wav` });
+    truth.set(c.id, real);
+    return c;
+  });
+  const isLav = new Set(lav.map((c) => c.id));
+  const gen = (c: ClipMeta, start: number, dur: number, sr: number) => {
+    const len = Math.min(dur, c.durationSec - start);
+    const from = truth.get(c.id)! + start;
+    if (isLav.has(c.id)) return record(from, len, sr, 0.8, 3 + Math.round(start), { bursts: hall });
+    const a = record(from, len, sr, 0.3, 11 + Math.round(start), { bursts: hall, noise: 0 });
+    const b = record(from, len, sr, 0.9, 13 + Math.round(start), { bursts: near });
+    return a.map((v, i) => v + b[i]);
+  };
+  const audio: AudioFetch = {
+    features: async (c, start, dur) => { const s = gen(c, start, dur, FEAT_SR); const p = pickChannel([s, s], FEAT_SR, peakDb, SILENCE_DB); return { feat: p.feat, peakDb: p.peakDb, channel: p.channel }; },
+    samples: async (c, start, dur) => gen(c, start, dur, FINE_SR),
+  };
+  const cams = [camera('Камера', [c1, c2]), camera('Петличка', lav)];
+  const r = await alignByAudio(cams, runSync(cams), audio, { searchSec: 30, maxAnchors: 8, isEnabled: () => true });
+  const final = runSync(cams, r.corrections);
+  const at = (id: string) => final.placements.find((p) => p.clipId === id)!.start;
+  let right = 0;
+  for (const c of lav) {
+    const e = at(c.id) - at(c1.id) - (truth.get(c.id)! - truth.get(c1.id)!);
+    if (Math.abs(e) < 0.005) right++;
+    else assert.ok(r.unsure?.[c.id], `${c.name}: мимо на ${(e * 1000).toFixed(0)} мс без пометки`);
+  }
+  assert.ok(right >= 3, `на месте ${right} из 4`);
+});
+
+// Концерт тестера: в антракте петлички перезапустили запись, а камеру второй половины включили за 15–33 с до этого.
+// Группы половин по звуку целиком не связались; вторая вставала по часам камеры (точным до секунды), а раньше — склейкой
+// петлички поверх паузы перезапуска, на секунду мимо и без пометки. Мост — короткие окна через стык.
+function bridgeScene(shared: boolean, jumpA2 = 0) {
+  const bursts = (seed: number, gap: [number, number], amp: [number, number]): Burst[] => {
+    const r = rng(seed); const out: Burst[] = [];
+    for (let t = T16 - 200; t < T16 + 2000; t += gap[0] + r() * (gap[1] - gap[0])) out.push({ t, amp: amp[0] + r() * (amp[1] - amp[0]), freqs: Array.from({ length: 6 }, () => 300 + r() * 5500), phases: Array.from({ length: 6 }, () => r() * Math.PI * 2) });
+    return out;
+  };
+  const hall = bursts(71, [0.3, 1.6], [0.3, 0.9]);
+  const near = bursts(73, [0.1, 0.5], [0.5, 1.1]);
+  const other = bursts(79, [0.3, 1.6], [0.3, 0.9]); // звук другого зала — для контроля
+  const truth = new Map<string, number>();
+  const mk = (real: number, dur: number, clockErr: number, over: Partial<ClipMeta> = {}) => {
+    const c = clip({ start: real + clockErr, durationSec: dur, recordedSec: dur, ...over });
+    truth.set(c.id, real);
+    return c;
+  };
+  // Камера A: первый клип в первой половине, второй — во второй; часы точны до секунды (ошибки +0,4 и −0,6 с).
+  const a1 = mk(T16 + 100, 300, 0.4);
+  const a2 = mk(T16 + 640 - 25, 660, -0.6 + jumpA2);
+  // Камера B — только первая половина.
+  const b1 = mk(T16, 600, 0.2);
+  // Петличка: перезапуск в антракте — пауза 1 с, даты файлов ±0,4 с, часы на 20 мин вперёд.
+  const lav = { hasVideo: false, rate: null, width: null, height: null, audioChannels: 1 } as Partial<ClipMeta>;
+  const l1 = mk(T16 - 30, 670, 1235 + 0.3, lav);
+  const l2 = mk(T16 + 641, 659, 1235 - 0.4, lav);
+  for (const c of [l1, l2]) Object.assign(c, { clock: { ...c.clock!, source: 'file', precisionSec: 0.01 } });
+  Object.assign(l1, { name: 'LAV_0001.wav' });
+  Object.assign(l2, { name: 'LAV_0002.wav' });
+  const isLav = new Set([l1.id, l2.id]);
+  const gen = (c: ClipMeta, start: number, dur: number, sr: number) => {
+    const len = Math.min(dur, c.durationSec - start);
+    const from = truth.get(c.id)! + start;
+    if (isLav.has(c.id)) return record(from, len, sr, 0.8, 3 + Math.round(start), { bursts: hall });
+    const x = record(from, len, sr, 0.3, 11 + Math.round(start), { bursts: c === a2 && !shared ? other : hall, noise: 0 });
+    const y = record(from, len, sr, 0.9, 13 + Math.round(start) + (c === a2 ? 500 : 0), { bursts: near });
+    return x.map((v, i) => v + y[i]);
+  };
+  const audio: AudioFetch = {
+    features: async (c, start, dur) => { const s = gen(c, start, dur, FEAT_SR); const p = pickChannel([s, s], FEAT_SR, peakDb, SILENCE_DB); return { feat: p.feat, peakDb: p.peakDb, channel: p.channel }; },
+    samples: async (c, start, dur) => gen(c, start, dur, FINE_SR),
+  };
+  const cams = [camera('A', [a1, a2]), camera('B', [b1]), camera('Петличка', [l1, l2])];
+  return { cams, audio, truth, a2, b1, all: [a1, a2, b1, l1, l2] };
+}
+
+test('Мост через антракт: группа второй половины находится короткими окнами там, где камера звучит с петличкой до перезапуска', async () => {
+  const sc = bridgeScene(true);
+  const r = await alignByAudio(sc.cams, runSync(sc.cams), sc.audio, opts);
+  const final = runSync(sc.cams, r.corrections);
+  const at = (id: string) => final.placements.find((p) => p.clipId === id)!.start;
+  for (const c of sc.all) {
+    const e = at(c.id) - at(sc.b1.id) - (sc.truth.get(c.id)! - sc.truth.get(sc.b1.id)!);
+    assert.ok(Math.abs(e) < 0.005, `${c.name}: ${(e * 1000).toFixed(0)} мс; ${(r.log ?? []).filter((l) => /мост/.test(l)).join(' | ')}`);
+  }
+});
+
+test('Мост от места по часам петлички: часы камеры второй половины прыгнули на 40 с, а подтверждённая петличка рядом верна', async () => {
+  const sc = bridgeScene(true, 40);
+  const r = await alignByAudio(sc.cams, runSync(sc.cams), sc.audio, opts);
+  const final = runSync(sc.cams, r.corrections);
+  const at = (id: string) => final.placements.find((p) => p.clipId === id)!.start;
+  for (const c of sc.all) {
+    const e = at(c.id) - at(sc.b1.id) - (sc.truth.get(c.id)! - sc.truth.get(sc.b1.id)!);
+    assert.ok(Math.abs(e) < 0.005 || r.unsure?.[c.id], `${c.name}: ${(e * 1000).toFixed(0)} мс без пометки; ${(r.log ?? []).filter((l) => /мост/.test(l)).join(' | ')}`);
+  }
+  const e2 = at(sc.a2.id) - at(sc.b1.id) - (sc.truth.get(sc.a2.id)! - sc.truth.get(sc.b1.id)!);
+  assert.ok(Math.abs(e2) < 0.005, `вторая половина мимо на ${(e2 * 1000).toFixed(0)} мс; ${(r.log ?? []).filter((l) => /мост/.test(l)).join(' | ')}`);
+});
+
+test('Мост без общего звука через стык не «находится»: вторая половина стоит по часам и помечена', async () => {
+  const sc = bridgeScene(false);
+  const r = await alignByAudio(sc.cams, runSync(sc.cams), sc.audio, opts);
+  assert.ok(!(r.log ?? []).some((l) => /мост .*поправка/.test(l)), (r.log ?? []).filter((l) => /мост/.test(l)).join(' | '));
+  const final = runSync(sc.cams, r.corrections);
+  const at = (id: string) => final.placements.find((p) => p.clipId === id)!.start;
+  for (const c of sc.all) {
+    const e = at(c.id) - at(sc.b1.id) - (sc.truth.get(c.id)! - sc.truth.get(sc.b1.id)!);
+    if (Math.abs(e) >= 0.005) assert.ok(r.unsure?.[c.id], `${c.name}: мимо на ${(e * 1000).toFixed(0)} мс без пометки`);
+  }
+});
+
+test('Предохранитель: записи рекордера с другой ошибкой часов, подтверждённые одним устройством, — спорные', () => {
+  const support: Record<number, string[]> = { 1: ['CAM 01', 'CAM 02'], 2: ['CAM 01', 'Mic 01'], 3: ['ZOOM'], 4: ['ZOOM'] };
+  const of = (ids: Set<number>) => new Set([...ids].flatMap((id) => support[id] ?? []));
+  // Петлички: две записи по звуку на −264,6 с, две — на −190 с (их протащил за собой один Zoom).
+  const v = clockCompanies([{ id: 1, err: -264.6, length: 900 }, { id: 2, err: -265.1, length: 1300 }, { id: 3, err: -190.2, length: 990 }, { id: 4, err: -190.9, length: 2100 }], of);
+  assert.ok(v);
+  assert.deepEqual([...v.main].sort(), [1, 2]);
+  assert.equal(v.disputed.length, 1);
+  assert.deepEqual([...v.disputed[0].ids].sort(), [3, 4]);
+  assert.deepEqual(v.disputed[0].via, ['ZOOM']);
+  assert.ok(Math.abs(v.disputed[0].gap - 74.3) < 0.5);
+  // Настоящий скачок, подтверждённый двумя устройствами (Zoom тестера: 0004/0005 — камеры и петличка), не спорный.
+  const zoom: Record<number, string[]> = { 1: ['CAM 01', 'CAM 02', 'Mic 01', 'Mic 02'], 2: ['Mic 02'], 3: ['CAM 01', 'CAM 02', 'Mic 02'] };
+  const z = clockCompanies([{ id: 1, err: 190, length: 2400 }, { id: 2, err: 115, length: 700 }, { id: 3, err: 115.3, length: 2600 }], (ids) => new Set([...ids].flatMap((id) => zoom[id])));
+  assert.ok(z && z.disputed.length === 0);
+  // Камера и рекордер вдвоём: обе компании подтверждает одна камера — не спорные (верим звуку, а не меткам).
+  const two = clockCompanies([{ id: 1, err: 191.6, length: 800 }, { id: 2, err: 117.1, length: 1900 }], () => new Set(['A']));
+  assert.ok(two && two.disputed.length === 0);
+  // Ошибки часов в пределах 2 с — одна компания, спорить не о чем.
+  assert.equal(clockCompanies([{ id: 1, err: 10, length: 100 }, { id: 2, err: 11.5, length: 100 }, { id: 3, err: 12.9, length: 100 }], () => new Set()), null);
+});
+
+// Ложная связь у камеры (повтор отчёта тестера): короткий клип совпал по звуку с рекордером на минуту позже своего места
+// (повтор звука), вошёл в главную группу и через «ошибку часов камеры» увёл бы за собой её клипы без общего звука.
+// Его ошибка часов спорит с остальными кусками камеры, а подтверждает её одно устройство — связь снимается: клип
+// стоит по часам камеры или помечен, но не мимо молча; остальные клипы камеры на месте.
+test('Камера: короткий клип, совпавший с рекордером не там (повтор звука), не уводит камеру и не стоит мимо молча', async () => {
+  const truth = new Map<string, number>(); // где клип на самом деле
+  const sound = new Map<string, number>(); // откуда его звук
+  const mk = (real: number, dur: number, clockError: number, heardAt = real) => {
+    const c = clip({ start: Math.floor(real + clockError), durationSec: dur, recordedSec: dur });
+    truth.set(c.id, real);
+    sound.set(c.id, heardAt);
+    return c;
+  };
+  const a1 = mk(T16 + 10.3, 300, 5.4);
+  const lie = mk(T16 + 400.6, 33, 5.4, T16 + 461.6); // звук этого клипа — на 61 с позже его места
+  const a3 = mk(T16 + 500.2, 300, 5.4);
+  const lone = mk(T16 + 1300.7, 60, 5.4); // общего звука ни с кем: место — по часам камеры
+  const b1 = mk(T16 + 20.1, 280, -2.6);
+  const b2 = mk(T16 + 520.4, 260, -2.6);
+  const rec = Object.assign(clip({ start: T16, durationSec: 900, recordedSec: 900, hasVideo: false, rate: null, width: null, height: null }), { audioChannels: 2 });
+  truth.set(rec.id, T16);
+  sound.set(rec.id, T16);
+  const cams = [camera('A', [a1, lie, a3, lone]), camera('B', [b1, b2]), camera('Рекордер', [rec])];
+  const result = await alignByAudio(cams, runSync(cams), fakeAudio(sound), opts);
+  const final = runSync(cams, result.corrections);
+  const at = (c: ClipMeta) => final.placements.find((p) => p.clipId === c.id)!.start;
+  const err = (c: ClipMeta) => at(c) - at(rec) - (truth.get(c.id)! - T16);
+  for (const c of [a1, a3, b1, b2]) assert.ok(Math.abs(err(c)) < 0.005, `${c.id}: ${(err(c) * 1000).toFixed(1)} мс`);
+  // Клип без общего звука — по часам камеры (точным до секунды), а не за ложной связью.
+  assert.ok(Math.abs(err(lone)) < 1.5, `клип без звука: ${err(lone).toFixed(2)} с`);
+  assert.ok(Math.abs(err(lie)) < 1.5 || result.unsure?.[lie.id], `ложный клип мимо на ${err(lie).toFixed(2)} с без пометки`);
 });

@@ -2,6 +2,7 @@ import type { IssueAction } from '../../core/types.ts';
 import { formatShift } from '../../core/format.ts';
 import { useApp } from '../App.tsx';
 import { api } from '../api.ts';
+import { playNotifySound } from '../notifySound.ts';
 import { buildReport } from '../report.ts';
 import { IconAlert, IconError, IconInfo } from '../icons.tsx';
 
@@ -59,7 +60,10 @@ export function ErrorsPage() {
     const off = api.onReportProgress((p) => setCollecting(p));
     try {
       const path = await api.saveExtendedReport(`TimesynCam-расширенный-отчёт-${stamp()}.zip`, clips, buildReport(state, issues));
-      if (path) dispatch({ type: 'toast', text: 'Расширенный отчёт сохранён — отправьте этот архив разработчику', revealPath: path });
+      if (path) {
+        playNotifySound('report');
+        dispatch({ type: 'toast', text: 'Расширенный отчёт сохранён — отправьте этот архив разработчику', revealPath: path });
+      }
     } catch {
       dispatch({ type: 'toast', text: 'Не получилось собрать отчёт — проверьте, что на диске хватает места' });
     } finally {

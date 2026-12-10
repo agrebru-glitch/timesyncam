@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { applyRelocation, findDuplicates, findStrays, pilePlacements, planRelocation, relocateFrames, relocationIssues, runSync, sessionGroup } from '../src/core/sync.ts';
 import { buildFcp7Xml, defaultTimelineRate } from '../src/core/fcp7.ts';
+import { channelLabels } from '../src/core/channels.ts';
 import { camera, clip, T16 } from './fixtures.ts';
 import { parseTc, tcToSeconds } from '../src/core/timecode.ts';
 
@@ -508,6 +509,86 @@ test('Клипы, поставленные по звуку, не двигают�
   assert.ok(!s.issues.some((i) => /накладываются/.test(i.title)), s.issues.map((i) => i.title).join('; '));
 });
 
+test('Удаление предшественника после сверки не сдвигает исправленные по звуку клипы: регресс 0276 → 0277 на 150 мс', () => {
+  // Как у Mic 01 в отчёте тестера: исходные часы 0277 на 0,15 с раньше конца прижатого 0276.
+  // Поправка 0277 отсчитана от базы с 0276; удаление 0276 не должно менять абсолютное место 0277.
+  const files = [0, 9.9, 19.85].map((t) => clip({
+    start: T16 + t,
+    durationSec: 10,
+    recordedSec: 10,
+    hasVideo: false,
+    rate: null,
+    frames: null,
+    width: null,
+    height: null,
+  }));
+  const corrections = { [files[0].id]: 0, [files[1].id]: 0.02, [files[2].id]: 0.03 };
+  const cam = camera('Mic 01', files);
+  const at = (r: ReturnType<typeof runSync>, i: number) => r.placements.find((p) => p.clipId === files[i].id)!.start;
+  const before = runSync([cam], corrections);
+  const excluded = { ...cam, excludedClipIds: [files[1].id] };
+  const after = runSync([excluded], corrections);
+  assert.ok(!after.placements.some((p) => p.clipId === files[1].id));
+  assert.ok(Math.abs(at(after, 2) - at(before, 2)) < 1e-9, `0277 сдвинулся на ${((at(after, 2) - at(before, 2)) * 1000).toFixed(1)} мс`);
+  const restored = runSync([cam], corrections);
+  assert.ok(Math.abs(at(restored, 2) - at(before, 2)) < 1e-9, 'возврат клипа восстанавливает исходную раскладку');
+});
+
+test('Клип, исключённый до сверки, не входит в базу поправок: итог совпадает с исходной грубой раскладкой', () => {
+  const files = [0, 9.9, 19.85].map((t) => clip({ start: T16 + t, durationSec: 10, recordedSec: 10, hasVideo: false, rate: null, frames: null, width: null, height: null }));
+  const cam = camera('Mic 01', files, { excludedClipIds: [files[1].id] });
+  const coarse = runSync([cam]);
+  const corrections = { [files[0].id]: 0, [files[2].id]: 0.03 };
+  const final = runSync([cam], corrections);
+  const at = (r: ReturnType<typeof runSync>, i: number) => r.placements.find((p) => p.clipId === files[i].id)!.start;
+  assert.ok(Math.abs(at(final, 2) - (at(coarse, 2) + corrections[files[2].id])) < 1e-9);
+});
+
+test('Удаление после сверки не выключает распознанный Rec Run и не двигает оставшиеся клипы', () => {
+  let tc = 50000;
+  const files = [0, 100, 200, 300].map((t) => {
+    const c = clip({ start: T16 + t, tcSeconds: tc });
+    tc += 10;
+    return c;
+  });
+  const corrections = Object.fromEntries(files.map((c) => [c.id, 0]));
+  const cam = camera('Rec Run', files);
+  const before = runSync([cam], corrections);
+  assert.equal(before.cameras[0].timeSource, 'clock');
+  const after = runSync([{ ...cam, excludedClipIds: [files[0].id] }], corrections);
+  assert.equal(after.cameras[0].timeSource, 'clock');
+  for (const c of files.slice(1)) {
+    const a = before.placements.find((p) => p.clipId === c.id)!;
+    const b = after.placements.find((p) => p.clipId === c.id)!;
+    assert.ok(Math.abs(a.start - b.start) < 1e-9, `${c.name}: ${(b.start - a.start) * 1000} мс`);
+  }
+});
+
+test('Удаление после сверки сохраняет исходную оценку «часы − тайм-код»: регресс t2n на 40/80 мс', () => {
+  // Точные метаданные CAM 01 из сохранённого отчёта t2n, включая переход тайм-кода через полночь.
+  const data: [number, number, number][] = [
+    [1793782871, 84520.84, 20.16],
+    [1793782931, 84580.6, 5.76],
+    [1793782949, 84598.76, 449.28],
+    [1793783562, 85211.44, 597.12],
+    [1793785487, 736.28, 14.88],
+  ];
+  const files = data.map(([start, tcSeconds, durationSec]) => clip({ start, tcSeconds, durationSec, recordedSec: durationSec }));
+  const corrections = Object.fromEntries(files.map((c) => [c.id, 0]));
+  const cam = camera('CAM 01', files);
+  const before = runSync([cam], corrections);
+  for (const removed of [files[0], files[4]]) {
+    const after = runSync([{ ...cam, excludedClipIds: [removed.id] }], corrections);
+    assert.equal(after.cameras[0].timecodeVsClockSec, before.cameras[0].timecodeVsClockSec);
+    for (const c of files) {
+      if (c === removed) continue;
+      const a = before.placements.find((p) => p.clipId === c.id)!;
+      const b = after.placements.find((p) => p.clipId === c.id)!;
+      assert.ok(Math.abs(a.start - b.start) < 1e-9, `без ${removed.name}: ${c.name} сдвинулся на ${(b.start - a.start) * 1000} мс`);
+    }
+  }
+});
+
 test('Дорожки одного дубля рекордера (…_Tr1, …_Tr2) — не наложение: каждая на своей дорожке, без ошибки', () => {
   const take = (name: string, start = T16, dur = 4186.49) => {
     const c = clip({ start, durationSec: dur, recordedSec: dur, hasVideo: false, rate: null, frames: null, width: null, height: null, audioChannels: 1 });
@@ -525,6 +606,25 @@ test('Дорожки одного дубля рекордера (…_Tr1, …_Tr
   // И та же дорожка другой длины — тоже.
   const other = runSync([camera('Zoom', [take('ZOOM0001_Tr1.WAV'), take('ZOOM0001_Tr2.WAV', T16, 3000)])]);
   assert.ok(other.issues.some((i) => i.severity === 'error' && /накладываются/.test(i.title)));
+});
+
+test('Резервная копия Zoom (…_BU) — та же запись: без ошибки, основные файлы на первой строке, резерв — на второй', () => {
+  // Отзыв тестера 15.11.2026: Zoom H5 пишет рядом с ZOOM0001.WAV файл ZOOM0001_BU.WAV на 12 дБ тише — та же метка BWF,
+  // та же длина. Было: три ошибки «накладываются» и основные с резервом вперемешку по строкам.
+  const take = (name: string, tc: number, dur: number) => {
+    const c = clip({ start: T16 + tc, durationSec: dur, recordedSec: dur, hasVideo: false, rate: null, frames: null, width: null, height: null, audioChannels: 2 });
+    return Object.assign(c, { name, tc: { text: '', seconds: 45000 + tc, countRate: 25, drop: false, source: 'bwf' as const } });
+  };
+  // Порядок файлов на входе — как попало (резерв то первым, то вторым).
+  const files = [take('ZOOM0001_BU.WAV', 0, 2400), take('ZOOM0001.WAV', 0, 2400), take('ZOOM0002.WAV', 2480, 700), take('ZOOM0002_BU.WAV', 2480, 700), take('ZOOM0003_BU.WAV', 3200, 2600), take('ZOOM0003.WAV', 3200, 2600)];
+  const cam = camera('ZOOM H5', files);
+  const r = runSync([cam]);
+  assert.ok(!r.issues.some((i) => /накладываются/.test(i.title)), r.issues.map((i) => i.title).join('; '));
+  for (const f of files) assert.equal(r.placements.find((p) => p.clipId === f.id)!.lane, f.name.includes('_BU') ? 1 : 0, f.name);
+  assert.deepEqual([...channelLabels(cam, r.placements)], [[0, 'основная'], [1, 'резерв']]);
+  // Копия — только при той же длине и метке: другой файл с тем же именем и суффиксом _BU, но иной длиной, — наложение.
+  const bad = runSync([camera('ZOOM H5', [take('ZOOM0001.WAV', 0, 100), take('ZOOM0001_BU.WAV', 0, 90)])]);
+  assert.ok(bad.issues.some((i) => i.severity === 'error' && /накладываются/.test(i.title)));
 });
 
 test('Каналы рекордера …S3/…S4 со временем из даты файла — дорожки одного дубля, не наложение', () => {

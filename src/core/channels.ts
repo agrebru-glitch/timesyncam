@@ -13,10 +13,15 @@ export function channelLabels(cam: Camera, placements: Placement[]): Map<number,
   const lanes = [...new Set(own.map((p) => p.lane))].sort((a, b) => a - b);
   if (lanes.length < 2) return out;
   const clipOf = new Map(cam.clips.map((c) => [c.id, c] as const));
-  for (const lane of lanes) {
+  const tailOf = new Map(lanes.map((lane) => {
     const tails = new Set(own.filter((p) => p.lane === lane).map((p) => trackTail(clipOf.get(p.clipId)?.name ?? '') ?? ''));
-    const tail = tails.size === 1 ? [...tails][0] : '';
-    out.set(lane, tail || `канал ${lane + 1}`);
+    return [lane, tails.size === 1 ? [...tails][0] : ''] as const;
+  }));
+  // Резервная копия Zoom (…_BU) — «резерв», а строка с основными файлами рядом с ней — «основная».
+  const backup = [...tailOf.values()].includes('BU');
+  for (const lane of lanes) {
+    const tail = tailOf.get(lane)!;
+    out.set(lane, tail === 'BU' ? 'резерв' : tail || (backup ? 'основная' : `канал ${lane + 1}`));
   }
   return out;
 }

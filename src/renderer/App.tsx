@@ -1,6 +1,7 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useReducer, useRef } from 'react';
+import { createContext, useCallback, useContext, useEffect, useMemo, useReducer, useRef, useState } from 'react';
+import { startupSupportNotice } from './supportNotice.ts';
 import type { Dispatch } from 'react';
-import type { Issue, Placement } from '../core/types.ts';
+import type { ClipMeta, Issue, Placement } from '../core/types.ts';
 import { applyRelocation, pilePlacements, planRelocation, relocateFrames, relocationIssues, runSync } from '../core/sync.ts';
 import { AUDIO_SEARCH_SEC, heardCameras } from '../core/audioSync.ts';
 import { controlCorrections } from '../core/qrSync.ts';
@@ -11,6 +12,7 @@ import { pluralRu } from '../core/format.ts';
 import { api } from './api.ts';
 import { audible, canExport, initialState, isScanning, needsSync, newCamera, reducer } from './state.ts';
 import { previewAudio } from './previewAudio.ts';
+import { playNotifySound } from './notifySound.ts';
 import { audioByChannel } from '../core/channels.ts';
 import type { Action, ControlInfo, State, SyncMode } from './state.ts';
 import { QrScreen } from './components/QrScreen.tsx';
@@ -24,6 +26,7 @@ import { ErrorsPage } from './components/ErrorsPage.tsx';
 import { FaqPage } from './components/FaqPage.tsx';
 import { ExportDialog } from './components/ExportDialog.tsx';
 import { SplitDialog } from './components/SplitDialog.tsx';
+import { OrderDialog } from './components/OrderDialog.tsx';
 import { isMac } from './platform.ts';
 
 interface Ctx {
@@ -35,6 +38,16 @@ interface Ctx {
   fps: number;
   addFolders: (cameraId: string | null, folders: string[]) => Promise<void>;
   doSync: (mode?: SyncMode) => void;
+  setMaterialOrder: (on: boolean) => void;
+}
+
+const ORDER_KEY = 'timesyncam.materialOrder';
+function savedOrder(): boolean {
+  try {
+    return localStorage.getItem(ORDER_KEY) !== '0';
+  } catch {
+    return true;
+  }
 }
 
 const MODE_KEY = 'timesyncam.syncMode';
@@ -76,9 +89,13 @@ let scanIssueSeq = 0;
 let controlIssueSeq = 0;
 
 export function App() {
-  const [state, dispatch] = useReducer(reducer, initialState, (s) => ({ ...s, syncMode: savedMode(), previewOn: savedPreview(), soundOn: savedSound() }));
+  const [state, dispatch] = useReducer(reducer, initialState, (s) => ({ ...s, syncMode: savedMode(), previewOn: savedPreview(), soundOn: savedSound(), materialOrder: savedOrder() }));
   const stateRef = useRef(state);
   stateRef.current = state;
+
+  useEffect(() => {
+    dispatch({ type: 'toast', ...startupSupportNotice(new Date()) });
+  }, []);
 
   const synced = !!state.sync && !needsSync(state);
   const placements = useMemo(
@@ -104,7 +121,7 @@ export function App() {
 
   // Папки и файлы для камеры. Вся перетащенная пачка читается одной задачей; новая пачка на ту же камеру
   // ждёт, пока дочитается предыдущая.
-  const scanQueue = useRef(new Map<string, Promise<void>>());
+  const scanQueue = useRef(new Map<string, Promise<ClipMeta[]>>());
   const scanInto = useCallback(async (targetId: string, paths: string[]) => {
     dispatch({ type: 'scan-start', cameraId: targetId });
     const res = await api.scanPaths(targetId, paths).catch(() => null);
@@ -148,6 +165,7 @@ export function App() {
     }
     dispatch({ type: 'scan-done', cameraId: targetId, clips: res?.clips ?? [], folders: res?.folders ?? [], issues: scanIssues });
     if (res) requestWaveforms(res.clips);
+    return res?.clips ?? [];
   }, []);
 
   const addFolders = useCallback((cameraId: string | null, paths: string[]): Promise<void> => {
@@ -159,23 +177,35 @@ export function App() {
     const emptyTarget = !cameraId || (!!target && target.clips.length === 0 && !target.scanning && !scanQueue.current.has(target.id));
     if (emptyTarget) {
       return api.trackFolders(paths).catch(() => [] as { folder: string; files: string[] }[]).then(async (folders) => {
-        if (folders.length < 2) return addOne(cameraId, paths);
-        const ids: string[] = [];
+        if (folders.length < 2) {
+          await addOne(cameraId, paths);
+          return;
+        }
+        const entries: { id: string; clips: ClipMeta[] }[] = [];
+        let created = 0;
         const jobs = folders.map((f, i) => {
-          const job = addOne(i === 0 ? cameraId : null, f.files);
-          ids.push(lastTarget.current!);
+          const cid = i === 0 ? cameraId : null;
+          let idxOffset = 0;
+          if (!cid) {
+            const hasEmpty = stateRef.current.cameras.some((c) => c.clips.length === 0 && !c.scanning && !scanQueue.current.has(c.id));
+            if (!hasEmpty || i > 0) {
+              idxOffset = created++;
+            }
+          }
+          const job = addOne(cid, f.files, idxOffset).then((res) => {
+            entries.push(res);
+          });
           return job;
         });
         await Promise.all(jobs);
         // Карты одной камеры в разных подпапках: один и тот же серийный номер — одна дорожка.
-        const serialOf = (id: string) => {
-          const cam = stateRef.current.cameras.find((c) => c.id === id);
-          const serials = new Set(cam?.clips.map((c) => (c.camera.model && c.camera.serial ? `${c.camera.model}|${c.camera.serial}` : '')) ?? []);
+        const serialOf = (clips: ClipMeta[]) => {
+          const serials = new Set(clips.map((c) => (c.camera.model && c.camera.serial ? `${c.camera.model}|${c.camera.serial}` : '')));
           return serials.size === 1 ? [...serials][0] : '';
         };
         const seen = new Map<string, string>();
-        for (const id of ids) {
-          const key = serialOf(id);
+        for (const { id, clips } of entries) {
+          const key = serialOf(clips);
           if (!key) continue;
           const into = seen.get(key);
           if (into) dispatch({ type: 'merge-cameras', intoId: into, fromId: id });
@@ -183,31 +213,30 @@ export function App() {
         }
       });
     }
-    return addOne(cameraId, paths);
+    return addOne(cameraId, paths).then(() => undefined);
   }, [scanInto]);
 
-  const lastTarget = useRef<string | null>(null);
-  const addOne = useCallback((cameraId: string | null, paths: string[]): Promise<void> => {
+  const addOne = useCallback((cameraId: string | null, paths: string[], nameOffset = 0): Promise<{ id: string; clips: ClipMeta[] }> => {
     let targetId = cameraId;
     if (!targetId) {
       // Пустая камера (обычно «Камера 1» на старте) — файлы в неё, а не в ещё одну новую.
-      const empty = stateRef.current.cameras.find((c) => c.clips.length === 0 && !c.scanning && !scanQueue.current.has(c.id));
+      const empty = nameOffset === 0 ? stateRef.current.cameras.find((c) => c.clips.length === 0 && !c.scanning && !scanQueue.current.has(c.id)) : undefined;
       if (empty) {
         targetId = empty.id;
       } else {
-        const cam = newCamera(stateRef.current.cameras.length + 1);
+        const cam = newCamera(stateRef.current.cameras.length + 1 + nameOffset);
         dispatch({ type: 'add-camera', camera: cam });
         targetId = cam.id;
       }
     }
     const id = targetId;
-    lastTarget.current = id;
-    const job = (scanQueue.current.get(id) ?? Promise.resolve()).then(() => scanInto(id, paths));
+    const job = (scanQueue.current.get(id) ?? Promise.resolve([] as ClipMeta[])).then(() => scanInto(id, paths));
+    const wrapped = job.then((clips) => ({ id, clips }));
     scanQueue.current.set(id, job);
     void job.finally(() => {
       if (scanQueue.current.get(id) === job) scanQueue.current.delete(id);
     });
-    return job;
+    return wrapped;
   }, [scanInto]);
 
   // Синхронизация: тайм-код и часы; в режиме с контрольным кадром — сначала экран синхронизации;
@@ -264,7 +293,11 @@ export function App() {
         const key = `${clip.id}@${f.localSec.toFixed(2)}`;
         let result = stateRef.current.qrResults[key];
         if (result === undefined && clip.rate && clip.width && clip.height) {
-          result = (await api.scanQr(clip.path, f.localSec, rateValue(clip.rate), clip.width, clip.height, clip.durationSec))?.result ?? null;
+          try {
+            result = (await api.scanQr(clip.path, f.localSec, rateValue(clip.rate), clip.width, clip.height, clip.durationSec))?.result ?? null;
+          } catch {
+            result = null;
+          }
           dispatch({ type: 'qr-result', key, result });
         }
         dispatch({ type: 'qr-progress', done: i + 1 });
@@ -303,6 +336,7 @@ export function App() {
     if (chosen === 'timecode' || noFfmpeg) {
       dispatch({ type: 'audio-done', result: null });
       if (Object.keys(pre).length) dispatch({ type: 'synced', result: runSync(cameras, pre, fixed), fit: true });
+      playNotifySound('sync');
       dispatch({ type: 'export-hint', show: true });
       return;
     }
@@ -334,6 +368,7 @@ export function App() {
       dispatch({ type: 'audio-done', result: audio });
       // Звук и контрольные кадры могли передвинуть камеры на часы — заново показываем всю съёмку.
       dispatch({ type: 'synced', result: runSync(stateRef.current.cameras, audio.corrections, new Set([...heardCameras(audio), ...fixed])), fit: true });
+      playNotifySound('sync');
       dispatch({ type: 'export-hint', show: true });
     } catch {
       dispatch({ type: 'audio-done', result: null });
@@ -357,7 +392,7 @@ export function App() {
     void api.tools().then((tools) => dispatch({ type: 'tools', tools }));
     void api.checkUpdate().then((update) => update && dispatch({ type: 'update', update }));
     // Автозагрузка папок из переменных окружения — для проверки сборки без ручных действий.
-    api.onAutoload(async ({ folders, sync, tab, at, menu, view, control, mode, qr, preview }) => {
+    api.onAutoload(async ({ folders, sync, tab, at, menu, order, view, control, mode, qr, preview }) => {
       if (preview === '0') dispatch({ type: 'preview', on: false });
       const first = stateRef.current.cameras[0];
       for (let i = 0; i < folders.length; i++) {
@@ -377,6 +412,7 @@ export function App() {
       const [tabName, anchor] = (tab ?? '').split('#');
       if (tabName === 'errors' || tabName === 'faq') setTimeout(() => dispatch({ type: 'tab', tab: tabName, faqAnchor: anchor || null }), 100);
       if (menu) setTimeout(() => dispatch({ type: 'sync-menu', open: true }), 200);
+      if (order) setTimeout(() => dispatch({ type: 'order-ask', mode: stateRef.current.syncMode }), 200);
       const m = at ? /^(\d{1,2}):(\d{2}):(\d{2})$/.exec(at) : null;
       if (m) {
         setTimeout(() => {
@@ -409,10 +445,15 @@ export function App() {
   // первые куски, и курсор ждёт его, чтобы картинка и звук шли вместе.
   useEffect(() => {
     if (!state.playing) return;
+    const end = Math.max(0, ...placements.map((p) => p.end));
+    let started = stateRef.current.playhead ?? 0;
+    if (!placements.length || started >= end) {
+      dispatch({ type: 'play', playing: false });
+      return;
+    }
     let raf = 0;
     let last = performance.now();
     const sound = state.soundOn && state.tab === 'sync';
-    let started = stateRef.current.playhead ?? 0;
     let lastSet = started;
     // Каналы рекордера — отдельными дорожками звука: у каждого свои M и S.
     const channels = (cams: typeof state.cameras) => audioByChannel(cams, placements);
@@ -424,7 +465,6 @@ export function App() {
       const s = stateRef.current;
       const dt = (now - last) / 1000;
       last = now;
-      const end = Math.max(0, ...placements.map((p) => p.end));
       let next = (s.playhead ?? 0) + dt;
       if (sound) {
         // Курсор переставили на ходу (к следующему клипу, клавишами) — звук начинается заново с нового места.
@@ -497,7 +537,15 @@ export function App() {
     return () => window.removeEventListener('keydown', onKey);
   }, [fps, placements]);
 
-  const ctx: Ctx = { state, dispatch, placements, synced, issues, fps, addFolders, doSync };
+  const setMaterialOrder = useCallback((on: boolean) => {
+    dispatch({ type: 'material-order', on });
+    try {
+      localStorage.setItem(ORDER_KEY, on ? '1' : '0');
+    } catch {
+      // запоминать необязательно
+    }
+  }, []);
+  const ctx: Ctx = { state, dispatch, placements, synced, issues, fps, addFolders, doSync, setMaterialOrder };
   const scanning = isScanning(state);
   const wantSync = needsSync(state) && !scanning;
   const exportOk = canExport(state);
@@ -607,7 +655,7 @@ export function App() {
 
         <div className="toasts">
           {state.toasts.map((t) => (
-            <Toast key={t.id} id={t.id} text={t.text} revealPath={t.revealPath} />
+            <Toast key={t.id} {...t} />
           ))}
         </div>
       </div>
@@ -638,17 +686,25 @@ function ExportHint() {
   );
 }
 
-function Toast({ id, text, revealPath }: { id: number; text: string; revealPath?: string }) {
+function Toast({ id, text, revealPath, supportLabel }: { id: number; text: string; revealPath?: string; supportLabel?: string }) {
   const { dispatch } = useApp();
+  const [paused, setPaused] = useState(false);
   useEffect(() => {
-    const t = setTimeout(() => dispatch({ type: 'toast-dismiss', id }), revealPath ? 9000 : 4000);
+    if (paused) return;
+    const t = setTimeout(() => dispatch({ type: 'toast-dismiss', id }), supportLabel || revealPath ? 9000 : 4000);
     return () => clearTimeout(t);
-  }, [id, revealPath, dispatch]);
+  }, [id, revealPath, supportLabel, paused, dispatch]);
+  const close = () => dispatch({ type: 'toast-dismiss', id });
   return (
-    <div className="toast">
-      <span style={{ flex: 1 }}>{text}</span>
+    <div className="toast" onMouseEnter={() => supportLabel && setPaused(true)} onMouseLeave={(e) => {
+      if (supportLabel && !e.currentTarget.contains(document.activeElement)) setPaused(false);
+    }} onFocus={() => supportLabel && setPaused(true)} onBlur={(e) => {
+      if (supportLabel && !e.currentTarget.contains(e.relatedTarget) && !e.currentTarget.matches(':hover')) setPaused(false);
+    }}>
+      <span style={{ flex: 1 }} role={supportLabel ? 'status' : undefined}>{text}</span>
       {revealPath && <button className="btn small" onClick={() => void api.reveal(revealPath)}>Показать в папке</button>}
-      <button className="btn small ghost" aria-label="Закрыть" onClick={() => dispatch({ type: 'toast-dismiss', id })}><IconX /></button>
+      {supportLabel && <button className="btn small" onClick={() => { void api.openLink('support'); close(); }}>{supportLabel}</button>}
+      <button className="btn small ghost" aria-label="Закрыть" onClick={close}><IconX /></button>
     </div>
   );
 }
@@ -734,6 +790,7 @@ function SyncWorkspace() {
         <Viewer />
         {state.controlHint !== null && <ControlHint key={state.controlHint} />}
         {state.splitOffer && !state.cameras.find((c) => c.id === state.splitOffer)?.scanning && <SplitDialog cameraId={state.splitOffer} />}
+        {state.orderAsk && <OrderDialog mode={state.orderAsk} />}
       </div>
       <div className="splitter" onMouseDown={onSplitter} />
       <Timeline />

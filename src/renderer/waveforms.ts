@@ -9,6 +9,7 @@ const queue: ClipMeta[] = [];
 const listeners = new Set<() => void>();
 let version = 0;
 let running = 0;
+let clearGen = 0;
 const CONCURRENCY = 2;
 
 function notify(): void {
@@ -19,9 +20,10 @@ function notify(): void {
 async function pump(): Promise<void> {
   while (running < CONCURRENCY && queue.length) {
     const clip = queue.shift()!;
+    const gen = clearGen;
     running++;
     void api.waveform(clip.path, clip.audioStartSec ?? 0).then((w) => {
-      if (w) {
+      if (w && gen === clearGen) {
         waves.set(clip.id, w);
         notify();
       }
@@ -57,6 +59,7 @@ export function useWaveformVersion(): number {
 
 // Новый проект: волны старого не нужны.
 export function clearWaveforms(): void {
+  clearGen += 1;
   waves.clear();
   queued.clear();
   queue.length = 0;

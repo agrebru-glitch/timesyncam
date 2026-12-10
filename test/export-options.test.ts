@@ -58,11 +58,9 @@ test('Опции экспорта: без звука камер — в FCPXML у
   const off = buildFcpxml(cams, sync, { ...opts, cameraAudio: false });
   // srcEnable DaVinci 21.2 не понимает — его нет вовсе; клипы камер без звука — <clip> с одной картинкой (<video>).
   assert.ok(!/srcEnable/.test(on) && !/srcEnable/.test(off));
-  assert.ok(!/<video ref=/.test(on));
-  const pictures = [...off.matchAll(/<clip name="[^"]+" lane="[1-9]"[^>]*>(<video ref="[^"]+" [^>]*\/>)<keyword [^>]*\/><\/clip>/g)];
-  assert.equal(pictures.length, 3);
-  assert.ok(!/<audio /.test(off));
-  // Рекордер — как был, asset-clip под основной, вместе со звуком; клипы события в браузере — целиком.
+  assert.equal([...on.matchAll(/<audio ref=/g)].length, 3);
+  assert.equal([...off.matchAll(/<video ref=/g)].length, 3);
+  assert.doesNotMatch(off, /<audio ref=/);
   assert.match(off, /<asset-clip [^>]*lane="-1"[^>]*name="ZOOM0001\.WAV"/);
   assert.equal([...off.matchAll(/<asset-clip ref="[^"]+" start=/g)].length, 4);
 

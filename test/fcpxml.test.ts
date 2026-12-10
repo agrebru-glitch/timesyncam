@@ -46,7 +46,7 @@ test('FCPXML: звук рекордера встаёт на таймлинию �
 
   const [clipEl] = attr(xml, 'asset-clip', 'ZOOM0001.WAV');
   const [assetEl] = attr(xml, 'asset', 'ZOOM0001.WAV');
-  assert.equal(get(clipEl, 'lane'), '-1');
+  assert.equal(get(clipEl, 'lane'), '-2');
   const offset = sec(get(clipEl, 'offset'));
   assert.ok(Number.isInteger(Math.round(offset * 25 * 1e6) / 1e6), 'клип стоит на кадре таймлинии');
   const trim = sec(get(clipEl, 'start')) - sec(get(assetEl, 'start'));
@@ -67,43 +67,78 @@ test('FCPXML: видео на кадре, таймлиния с 00:00:00:00 и �
   assert.match(xml, /src="file:\/\/\/D:\/%D0%A1%D1%8A%D1%91%D0%BC%D0%BA%D0%B0%2027_10\/C0001\.MP4"/);
   assert.equal(/tcStart="([^"]+)"/.exec(xml)![1], '0s');
   // Первый клип съёмки (здесь рекордер) — в самом начале таймлинии.
-  assert.equal(Math.min(...[...xml.matchAll(/<asset-clip [^>]*offset="([^"]+)"/g)].map((m) => sec(m[1]))), 0);
-  const [clipEl] = attr(xml, 'asset-clip', 'C0001.MP4');
-  assert.equal(get(clipEl, 'lane'), '1');
+  assert.equal(sec(get(attr(xml, 'asset-clip', 'ZOOM0001.WAV')[0], 'offset')), 0);
+  const [clipEl] = attr(xml, 'clip', 'C0001.MP4');
+  assert.doesNotMatch(clipEl, / lane=/);
   const offset = sec(get(clipEl, 'offset'));
   const expected = r.placements.find((p) => p.clipId === video.id)!.start - originOf(cams, r, 25);
   assert.ok(Math.abs(offset - expected) <= 0.5 / 25 + 1e-9);
   assert.equal(get(clipEl, 'duration'), '10s');
 });
 
+test('FCPXML: клип V2/A2 пересекает конец клипа V1 с ненулевым исходным тайм-кодом', () => {
+  const primary = clip({ start: T16, tcSeconds: 3600, durationSec: 8 });
+  primary.tc!.text = '01:00:00:00';
+  const second = clip({ start: T16 + 6, durationSec: 5 });
+  const cams = [camera('Камера 1', [primary]), camera('Камера 2', [second])];
+  const coarse = runSync(cams);
+  const placements = coarse.placements.map((p) => {
+    const item = p.clipId === primary.id ? primary : second;
+    const start = item.clock!.epochSec;
+    return { ...p, start, end: start + item.durationSec };
+  });
+  const xml = buildFcpxml(cams, { ...coarse, placements }, {
+    name: 'Порядок', rate: { num: 25, den: 1 }, width: 1920, height: 1080, materialOrder: false,
+  });
+  const [base] = attr(xml, 'clip', primary.name);
+  assert.equal(get(base, 'offset'), '0s');
+  assert.equal(get(base, 'start'), '3600s');
+  const pair = attr(xml, 'clip', second.name);
+  assert.deepEqual(pair.map((el) => get(el, 'lane')), ['1', '-2']);
+  assert.deepEqual(pair.map((el) => get(el, 'offset')), ['3606s', '3606s']);
+  assert.deepEqual(pair.map((el) => get(el, 'duration')), ['5s', '5s']);
+});
+
 test('FCPXML: 29,97 — время в долях 1001/30000', () => {
   const { cams, r } = scene();
   const xml = buildFcpxml(cams, r, { name: 'NTSC', rate: { num: 30000, den: 1001 }, width: 1920, height: 1080 });
   assert.match(xml, /<format id="r0" frameDuration="1001\/30000s"/);
-  for (const m of xml.matchAll(/<asset-clip [^>]*offset="([^"]+)"/g)) {
+  const offsets = [...xml.matchAll(/<(?:clip|gap|asset-clip) [^>]*offset="([^"]+)"/g)];
+  assert.ok(offsets.length >= 4);
+  for (const m of offsets) {
     const frames = (sec(m[1]) * 30000) / 1001;
     assert.ok(Math.abs(frames - Math.round(frames)) < 1e-6, m[1]);
   }
 });
 
-test('FCPXML: клипы в файле по дорожкам — рекордер, потом камеры сверху вниз, чтобы звук лёг под своё видео', () => {
+test('FCPXML: V1 на основной линии, звук камер явно на A1/A2, рекордер на A3', () => {
   // Камера 2 включилась раньше камеры 1, рекордер — раньше всех.
   const a1 = clip({ start: T16 + 100 });
   const a2 = clip({ start: T16 + 300 });
   const b1 = clip({ start: T16 + 50 });
   const rec = clip({ start: T16 + 10 });
   Object.assign(rec, { name: 'ZOOM0001.WAV', hasVideo: false, rate: null, frames: null, width: null, height: null, durationSec: 600, recordedSec: 600 });
-  const cams = [camera('Камера 1', [a1, a2]), camera('Камера 2', [b1]), camera('Рекордер', [rec])];
+  const cams = [camera('Камера 2', [b1]), camera('Камера 1', [a1, a2]), camera('Рекордер', [rec])];
   const r = runSync(cams);
   const xml = buildFcpxml(cams, r, { name: 'Порядок', rate: { num: 25, den: 1 }, width: 3840, height: 2160 });
-  const order = [...xml.matchAll(/<asset-clip [^>]*lane="(-?\d+)"[^>]*name="([^"]+)"/g)].map((m) => `${m[1]} ${m[2]}`);
-  assert.deepEqual(order, [`-1 ZOOM0001.WAV`, `1 ${a1.name}`, `1 ${a2.name}`, `2 ${b1.name}`]);
+  const lanes = (xml: string, name: string) => attr(xml, 'clip', name)
+    .map((el) => / lane="([^"]+)"/.exec(el)?.[1] ?? 'primary');
+  assert.deepEqual(lanes(xml, a1.name), ['primary', '-1']);
+  assert.deepEqual(lanes(xml, a2.name), ['primary', '-1']);
+  assert.deepEqual(lanes(xml, b1.name), ['1', '-2']);
+  assert.equal(get(attr(xml, 'asset-clip', 'ZOOM0001.WAV')[0], 'lane'), '-3');
+
+  // Без сортировки по длительности: V1=A1 — первая видео-камера в проекте («Камера 2»), затем «Камера 1», рекордер снизу.
+  const xmlProj = buildFcpxml(cams, r, { name: 'ПорядокПроекта', rate: { num: 25, den: 1 }, width: 3840, height: 2160, materialOrder: false });
+  assert.deepEqual(lanes(xmlProj, b1.name), ['primary', '-1']);
+  assert.deepEqual(lanes(xmlProj, a1.name), ['1', '-2']);
+  assert.equal(get(attr(xmlProj, 'asset-clip', 'ZOOM0001.WAV')[0], 'lane'), '-3');
 });
 
 test('Папки — ключевыми словами для смарт-корзин DaVinci: у клипа в таймлинии и в событии — имя дорожки', () => {
   const { cams, r } = scene();
   const xml = buildFcpxml(cams, r, { name: 'Ключи', rate: { num: 25, den: 1 }, width: 3840, height: 2160 });
-  assert.match(xml, /<asset-clip [^>]*lane="[^"]+"[^>]*name="C0001\.MP4"[^>]*><keyword [^>]*value="Камера 1"\/><\/asset-clip>/);
+  assert.match(xml, /<clip name="C0001\.MP4"[^>]*><video [^>]*\/>[\s\S]*?<keyword [^>]*value="Камера 1"\/><\/clip>/);
   // Клипы события — целиком, после проекта, со своими ключевыми словами: отсюда DaVinci собирает смарт-корзины.
   const event = xml.slice(xml.indexOf('</project>'));
   assert.match(event, /<asset-clip ref="[^"]+" start="[^"]+" duration="[^"]+" name="ZOOM0001\.WAV"[^>]*><keyword [^>]*value="Рекордер"\/><\/asset-clip>/);

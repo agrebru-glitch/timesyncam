@@ -126,8 +126,8 @@ function Tile({ cam, index, big }: { cam: Camera; index: number; big: boolean })
     };
   }, [stillKey]);
   useEffect(() => {
-    if (!hit) setStill(null);
-  }, [hit?.clip.id]);
+    if (!hit || source || state.playing) setStill(null);
+  }, [hit?.clip.id, !!source, state.playing]);
 
   const flag = !hit || !hit.clip.hasVideo ? null : source ? (hit.clip.proxyPath ? 'прокси' : 'оригинал') : 'стоп-кадр';
   const audioOnly = cam.clips.length > 0 && cam.clips.every((c) => !c.hasVideo);
@@ -180,7 +180,7 @@ export function Viewer() {
   const cams = state.cameras;
   const single = state.viewMode === 'single' || cams.length === 1;
   const active = cams.find((c) => c.id === state.activeCameraId) ?? cams[0];
-  const shown = single ? [active] : trackOrder(cams);
+  const shown = single ? [active] : trackOrder(cams, state.materialOrder);
   const cols = shown.length <= 1 ? 1 : shown.length <= 4 ? 2 : shown.length <= 9 ? 3 : 4;
   const rows = Math.ceil(shown.length / cols);
 

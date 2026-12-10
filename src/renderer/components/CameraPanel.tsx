@@ -349,18 +349,18 @@ export function CameraPanel() {
   const { state, dispatch } = useApp();
   const [confirm, setConfirm] = useState(false);
   const hasClips = state.cameras.some((c) => c.clips.length > 0);
-  const busy = state.cameras.some((c) => c.scanning) || !!state.audioRun || !!state.qrRun;
+  const busy = state.cameras.some((c) => c.scanning) || !!state.audioRun || !!state.qrRun || !!state.exportRun || !!state.reportRun;
   // Очистить — начать новый проект: все дорожки и клипы уходят из программы, файлы на диске остаются.
   const clear = async () => {
     setConfirm(false);
-    dispatch({ type: 'clear-all' });
     clearWaveforms();
     await api.clearProject();
+    dispatch({ type: 'clear-all' });
     dispatch({ type: 'toast', text: 'Проект очищен. Файлы на диске не тронуты — программа их только читала.' });
   };
   return (
     <aside className="side">
-      {trackOrder(state.cameras).map((cam) => <CameraCard key={cam.id} cam={cam} index={state.cameras.indexOf(cam)} />)}
+      {trackOrder(state.cameras, state.materialOrder).map((cam) => <CameraCard key={cam.id} cam={cam} index={state.cameras.indexOf(cam)} />)}
       <button className="btn" style={{ justifyContent: 'center' }} onClick={() => dispatch({ type: 'add-camera' })}>
         <IconPlus /> Добавить источник
       </button>

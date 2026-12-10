@@ -1,21 +1,30 @@
 // Чтение «Экрана синхронизации» из видео: ffmpeg отдаёт кадры в оттенках серого, jsQR ищет в них QR-код.
-import { spawn } from 'node:child_process';
 import jsQR from 'jsqr';
 import { analyzeQr, parseQrPayload } from '../core/qrSync.ts';
 import type { QrFrame, QrResult } from '../core/qrSync.ts';
-import { toolPath } from './ffmpeg.ts';
+import { spawnTool } from './ffmpeg.ts';
 
 const WINDOW = 4; // секунд по обе стороны от отмеченного кадра
 const SCAN_WIDTH = 960;
 const PASS1_FPS = 4;
+const QR_TIMEOUT_MS = 120000;
 
 // Кадры по одному, без хранения всего окна в памяти.
 function frames(path: string, startSec: number, durSec: number, vf: string, w: number, h: number, onFrame: (i: number, gray: Buffer) => void): Promise<void> {
   return new Promise((resolve, reject) => {
-    const child = spawn(toolPath('ffmpeg'), ['-v', 'error', '-ss', startSec.toFixed(4), '-t', durSec.toFixed(4), '-i', path, '-an', '-vf', vf, '-f', 'rawvideo', '-pix_fmt', 'gray', 'pipe:1'], { windowsHide: true });
+    // -noautorotate: width/height заданы в кодированных пикселях контейнера; jsQR сам читает любой поворот.
+    const child = spawnTool('ffmpeg', ['-v', 'error', '-noautorotate', '-ss', startSec.toFixed(4), '-t', durSec.toFixed(4), '-i', path, '-an', '-vf', vf, '-f', 'rawvideo', '-pix_fmt', 'gray', 'pipe:1']);
     const size = w * h;
     let buf: Buffer = Buffer.alloc(0);
     let index = 0;
+    let err = '';
+    const timer = setTimeout(() => {
+      try { child.kill('SIGKILL'); } catch { /* ignore */ }
+      reject(new Error('ffmpeg qr timeout'));
+    }, QR_TIMEOUT_MS);
+    child.stderr.on('data', (d: Buffer) => {
+      if (err.length < 4000) err += d.toString();
+    });
     child.stdout.on('data', (d: Buffer) => {
       buf = buf.length ? Buffer.concat([buf, d]) : d;
       while (buf.length >= size) {
@@ -23,8 +32,15 @@ function frames(path: string, startSec: number, durSec: number, vf: string, w: n
         buf = buf.subarray(size);
       }
     });
-    child.on('error', reject);
-    child.on('close', () => resolve());
+    child.on('error', (e) => {
+      clearTimeout(timer);
+      reject(e);
+    });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      if (code !== 0) reject(new Error(err.trim().split('\n').pop() || `ffmpeg exited ${code}`));
+      else resolve();
+    });
   });
 }
 

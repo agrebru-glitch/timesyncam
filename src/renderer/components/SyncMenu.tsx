@@ -22,7 +22,7 @@ const OPTIONS: { mode: SyncMode; title: string; text: string }[] = [
 ];
 
 export function SyncMenu() {
-  const { state, dispatch, doSync } = useApp();
+  const { state, dispatch } = useApp();
   const ref = useRef<HTMLDivElement>(null);
   const noFfmpeg = state.tools?.ffmpeg === false;
 
@@ -33,7 +33,7 @@ export function SyncMenu() {
     };
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') dispatch({ type: 'sync-menu', open: false });
-      if (e.key === 'Enter') void doSync(state.syncMode);
+      if (e.key === 'Enter') dispatch({ type: 'order-ask', mode: state.syncMode });
     };
     window.addEventListener('mousedown', onDown);
     window.addEventListener('keydown', onKey);
@@ -41,7 +41,7 @@ export function SyncMenu() {
       window.removeEventListener('mousedown', onDown);
       window.removeEventListener('keydown', onKey);
     };
-  }, [dispatch, doSync, state.syncMode]);
+  }, [dispatch, state.syncMode]);
 
   return (
     <div className="sync-menu" ref={ref} role="menu" aria-label="Как синхронизировать">
@@ -54,7 +54,7 @@ export function SyncMenu() {
             role="menuitemradio"
             aria-checked={state.syncMode === o.mode}
             className={`sync-option ${o.mode === 'control' ? 'precise' : ''} ${state.syncMode === o.mode ? 'on' : ''} ${disabled ? 'locked' : ''}`}
-            onClick={() => !disabled && void doSync(o.mode)}
+            onClick={() => !disabled && dispatch({ type: 'order-ask', mode: o.mode })}
             title={noFrames ? 'Сначала отметьте контрольные кадры: правая кнопка по клипу на таймлинии → «Выбрать контрольным кадром»' : disabled ? 'Для сверки по звуку нужен ffmpeg' : undefined}
           >
             <span className="sync-icon" aria-hidden="true">

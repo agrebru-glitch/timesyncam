@@ -128,6 +128,7 @@ export interface AudioPiece {
   feat: Features;
   peakDb: number; // пик в dBFS: по нему видно, что микрофон был выключен
   channel: number; // канал, где звук чётче — его берёт и точная сверка
+  alt?: { feat: Features; channel: number }; // второй канал, если он местами несёт другой звук (только отпечаток всего файла)
 }
 export const SILENCE_DB = -70;
 
@@ -277,6 +278,7 @@ export interface AudioOptions {
   maxAnchors: number;
   isEnabled: (cameraId: string) => boolean;
   onProgress?: (done: number, total: number) => void;
+  shouldAbort?: () => boolean;
   concurrency?: number;
   pre?: Record<string, number>; // поправки по контрольным кадрам
   fixed?: Set<string>; // камеры с контрольным кадром — опорные

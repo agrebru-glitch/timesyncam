@@ -77,3 +77,52 @@ test('Время суток: камера с часами на 6–9 минут 
   ]);
   assert.ok(Math.abs(v - 120) < 1, `${v}`);
 });
+
+test('Два устройства: несвязанная группа не усредняет часы камеры со скачком BWF рекордера на десятки секунд', async () => {
+  const burstsFrom = (seed: number, gap: [number, number], amp: [number, number]): Burst[] => {
+    const r = rng(seed);
+    const out: Burst[] = [];
+    for (let t = T16 - 50; t < T16 + 1500; t += gap[0] + r() * (gap[1] - gap[0])) {
+      out.push({ t, amp: amp[0] + r() * (amp[1] - amp[0]), freqs: Array.from({ length: 6 }, () => 300 + r() * 5500), phases: Array.from({ length: 6 }, () => r() * Math.PI * 2) });
+    }
+    return out;
+  };
+  const hall = burstsFrom(91, [0.3, 1.5], [0.4, 0.9]);
+  const near = burstsFrom(93, [0.1, 0.5], [0.5, 1.1]);
+  const truth = new Map<string, number>();
+  // Два неперекрывающихся акта: камера A (точные часы 0) и Zoom (между Z1 и Z2 скачок BWF +100 с).
+  const a1 = clip({ start: T16 + 10, durationSec: 200, recordedSec: 200 });
+  const a2 = clip({ start: T16 + 400, durationSec: 200, recordedSec: 200 });
+  const a3 = clip({ start: T16 + 700, durationSec: 250, recordedSec: 250 });
+  truth.set(a1.id, T16 + 10);
+  truth.set(a2.id, T16 + 400);
+  truth.set(a3.id, T16 + 700);
+  const mkZ = (real: number, dur: number, tcShift: number) => {
+    const stamp = Math.floor(real + tcShift);
+    const c = clip({ start: stamp, tcSeconds: ((stamp + 3 * 3600) % 86400 + 86400) % 86400, durationSec: dur, recordedSec: dur, hasVideo: false, rate: null, width: null, height: null, audioChannels: 2 });
+    Object.assign(c, { tc: { ...c.tc!, source: 'bwf' } });
+    truth.set(c.id, real);
+    return c;
+  };
+  const z1 = mkZ(T16, 220, 180);
+  const z2 = mkZ(T16 + 380, 600, 80);
+  const isZ = new Set([z1.id, z2.id]);
+  const gen = (c: ClipMeta, start: number, dur: number, sr: number) => {
+    const len = Math.min(dur, c.durationSec - start);
+    const from = truth.get(c.id)! + start;
+    if (isZ.has(c.id)) return record(from, len, sr, 0.7, 5 + Math.round(start), { bursts: hall });
+    const h = record(from, len, sr, 0.4, 11 + Math.round(start), { bursts: hall, noise: 0 });
+    const n = record(from, len, sr, 0.9, 13 + Math.round(start), { bursts: near });
+    return h.map((v, i) => v + n[i]);
+  };
+  const audio: AudioFetch = {
+    features: async (c, start, dur) => { const s = gen(c, start, dur, FEAT_SR); const p = pickChannel([s, s], FEAT_SR, peakDb, SILENCE_DB); return { feat: p.feat, peakDb: p.peakDb, channel: p.channel }; },
+    samples: async (c, start, dur) => gen(c, start, dur, FINE_SR),
+  };
+  const cams = [camera('A', [a1, a2, a3]), camera('Zoom', [z1, z2])];
+  const r = await alignByAudio(cams, runSync(cams), audio, opts);
+  const final = runSync(cams, r.corrections);
+  const at = (id: string) => final.placements.find((p) => p.clipId === id)!.start;
+  const err = at(a1.id) - at(a2.id) - (truth.get(a1.id)! - truth.get(a2.id)!);
+  assert.ok(Math.abs(err) < 2, `ожидалось размещение первой группы по часам камеры A, получено ${(err).toFixed(2)} с`);
+});

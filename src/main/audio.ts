@@ -1,12 +1,23 @@
 // Звук для сверки камер и волны на таймлинии. ffmpeg вынимает нужный кусок звука, ядро считает отпечаток.
-import { AUDIO_SAMPLE_RATE, peakDb, SILENCE_DB, waveformPeaks } from '../core/audioSync.ts';
+import { AUDIO_SAMPLE_RATE, peakDb, SILENCE_DB, WAVE_RATE } from '../core/audioSync.ts';
 import type { AudioPiece } from '../core/audioSync.ts';
-import { BandEnergy, FEAT_RATE, FEAT_SR, FINE_SR, featuresFromEnergy, pickChannel } from '../core/audioFeatures.ts';
+import { BandEnergy, channelsDiffer, FEAT_RATE, FEAT_SR, FINE_SR, featuresFromEnergy, pickChannel } from '../core/audioFeatures.ts';
 import { runTool, spawnTool } from './ffmpeg.ts';
+import { stat } from 'node:fs/promises';
 
 const featCache = new Map<string, AudioPiece>();
+const featInflight = new Map<string, Promise<AudioPiece | null>>();
 const waves = new Map<string, Uint8Array>();
+const waveInflight = new Map<string, Promise<Uint8Array | null>>();
+const wholeCache = new Map<string, { piece: AudioPiece; bytes: number }>();
+const wholeInflight = new Map<string, Promise<AudioPiece | null>>();
+const WHOLE_CACHE_BYTES = 192 * 1024 * 1024;
+let wholeBytes = 0;
+let wholeGeneration = 0;
 const CACHE_LIMIT = 400;
+const WAVE_CACHE_LIMIT = 500;
+const STREAM_IDLE_MS = 120_000;
+const WAVE_FLOOR_DB = -54;
 
 function toFloat32(buf: Buffer): Float32Array {
   return new Float32Array(buf.buffer.slice(buf.byteOffset, buf.byteOffset + Math.floor(buf.length / 4) * 4));
@@ -65,34 +76,68 @@ export async function audioFeatures(path: string, startSec: number, durSec: numb
   const start = Math.max(0, startSec);
   const dur = durSec - (start - startSec);
   if (dur <= 0.5) return null;
-  const key = `${path}|${start.toFixed(2)}|${dur.toFixed(2)}`;
+  const first = timing?.start ?? 0;
+  const copy = timing?.copy ? 1 : 0;
+  const key = `${path}|${first.toFixed(3)}|${copy}|${start.toFixed(2)}|${dur.toFixed(2)}`;
   const hit = featCache.get(key);
   if (hit) return hit;
-  const inter = await decode(path, start, dur, ['-ac', '2', '-ar', String(FEAT_SR)], FEAT_SR, 2, timing);
-  if (!inter) return null;
-  const n = Math.floor(inter.length / 2);
-  const ch = [new Float32Array(n), new Float32Array(n)];
-  for (let i = 0; i < n; i++) {
-    ch[0][i] = inter[2 * i];
-    ch[1][i] = inter[2 * i + 1];
-  }
-  const picked = pickChannel(ch, FEAT_SR, peakDb, SILENCE_DB);
-  const piece: AudioPiece = { feat: picked.feat, peakDb: picked.peakDb, channel: picked.channel };
-  if (featCache.size > CACHE_LIMIT) featCache.delete(featCache.keys().next().value!);
-  featCache.set(key, piece);
-  return piece;
+  const existing = featInflight.get(key);
+  if (existing) return existing;
+  const job = (async (): Promise<AudioPiece | null> => {
+    const inter = await decode(path, start, dur, ['-ac', '2', '-ar', String(FEAT_SR)], FEAT_SR, 2, timing);
+    if (!inter) return null;
+    const n = Math.floor(inter.length / 2);
+    const ch = [new Float32Array(n), new Float32Array(n)];
+    for (let i = 0; i < n; i++) {
+      ch[0][i] = inter[2 * i];
+      ch[1][i] = inter[2 * i + 1];
+    }
+    const picked = pickChannel(ch, FEAT_SR, peakDb, SILENCE_DB);
+    const piece: AudioPiece = { feat: picked.feat, peakDb: picked.peakDb, channel: picked.channel };
+    if (featCache.size >= CACHE_LIMIT) featCache.delete(featCache.keys().next().value!);
+    featCache.set(key, piece);
+    return piece;
+  })().finally(() => {
+    featInflight.delete(key);
+  });
+  featInflight.set(key, job);
+  return job;
 }
 
 // Отпечаток всего файла — для сверки «все со всеми». Звук читается потоком, по кускам, и сразу
 // превращается в громкость по полосам для обоих каналов; берётся канал, где атаки звука чётче.
-// Хранится, пока открыта программа (в фоновом потоке сверки).
-const wholeCache = new Map<string, Promise<AudioPiece | null>>();
-
-export function audioWholeFeatures(path: string, durationSec: number, timing?: AudioTiming): Promise<AudioPiece | null> {
-  const hit = wholeCache.get(path);
-  if (hit) return hit;
-  const job = readWhole(path, durationSec, timing?.start ?? 0);
-  wholeCache.set(path, job);
+// Недавние отпечатки ускоряют повторную сверку в пределах бюджета памяти.
+export async function audioWholeFeatures(path: string, durationSec: number, timing?: AudioTiming): Promise<AudioPiece | null> {
+  const generation = wholeGeneration;
+  const file = await stat(path).catch(() => null);
+  if (!file || generation !== wholeGeneration) return null;
+  const first = timing?.start ?? 0;
+  const key = JSON.stringify([path, file.size, file.mtimeMs, file.ctimeMs, durationSec, first]);
+  const hit = wholeCache.get(key);
+  if (hit) {
+    wholeCache.delete(key);
+    wholeCache.set(key, hit);
+    return hit.piece;
+  }
+  const pending = wholeInflight.get(key);
+  if (pending) return pending;
+  const job = readWhole(path, durationSec, first).then((piece) => {
+    if (!piece || generation !== wholeGeneration) return piece;
+    const bytes = piece.feat.data.byteLength + (piece.alt?.feat.data.byteLength ?? 0);
+    if (bytes <= WHOLE_CACHE_BYTES) {
+      for (const [oldKey, old] of wholeCache) {
+        if (wholeBytes + bytes <= WHOLE_CACHE_BYTES) break;
+        wholeCache.delete(oldKey);
+        wholeBytes -= old.bytes;
+      }
+      wholeCache.set(key, { piece, bytes });
+      wholeBytes += bytes;
+    }
+    return piece;
+  }).finally(() => {
+    if (wholeInflight.get(key) === job) wholeInflight.delete(key);
+  });
+  wholeInflight.set(key, job);
   return job;
 }
 
@@ -106,7 +151,25 @@ function readWhole(path: string, durationSec: number, first: number): Promise<Au
     let rest: Buffer = Buffer.alloc(0);
     let same = true; // каналы одинаковые по всему файлу (моно, разложенное на два) — второй не берём
     const child = spawnTool('ffmpeg', ['-v', 'error', '-i', path, '-vn', '-ac', '2', '-ar', String(FEAT_SR), '-f', 'f32le', 'pipe:1']);
+    let settled = false;
+    const done = (res: AudioPiece | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(res);
+    };
+    const kill = () => {
+      try { child.kill('SIGKILL'); } catch { /* ignore */ }
+      done(null);
+    };
+    let timer = setTimeout(kill, STREAM_IDLE_MS);
+    const bump = () => {
+      clearTimeout(timer);
+      timer = setTimeout(kill, STREAM_IDLE_MS);
+    };
+    child.stderr.on('data', () => bump());
     child.stdout.on('data', (d: Buffer) => {
+      bump();
       const buf = rest.length ? Buffer.concat([rest, d]) : d;
       const usable = Math.floor(buf.length / 8) * 8;
       rest = buf.subarray(usable);
@@ -122,14 +185,19 @@ function readWhole(path: string, durationSec: number, first: number): Promise<Au
       ch[0].push(l);
       ch[1].push(r);
     });
-    child.on('error', () => resolve(null));
+    child.on('error', () => done(null));
     child.on('close', (code) => {
-      if (code !== 0 || ch[0].frames < 2) return resolve(null);
+      if (code !== 0 || ch[0].frames < 2) return done(null);
       const db = (peak: number) => (peak > 0 ? 20 * Math.log10(peak) : -200);
       const cands = (same ? [0] : [0, 1]).map((i) => ({ i, peakDb: db(ch[i].peak), raw: featuresFromEnergy(ch[i].energy(), ch[i].frames) }));
       const loud = cands.filter((c) => c.peakDb >= SILENCE_DB);
       const best = (loud.length ? loud : cands).reduce((a, b) => (b.raw.clarity > a.raw.clarity ? b : a));
-      resolve({ feat: best.raw.feat, peakDb: Math.max(...cands.map((c) => c.peakDb)), channel: best.i });
+      // Оба канала звучат и местами несут разный звук — второй канал хранится запасным: сверка пробует его, если по
+      // основному пара не нашлась. Какой канал слышит общий звук, может меняться по ходу записи: у рекордера тестера
+      // церемонию слышал только левый, а «чётче в целом» за 7,7 ч был правый.
+      const other = loud.length === 2 ? loud.find((c) => c !== best)! : null;
+      const alt = other && channelsDiffer(best.raw.feat, other.raw.feat) ? { feat: other.raw.feat, channel: other.i } : undefined;
+      done({ feat: best.raw.feat, peakDb: Math.max(...cands.map((c) => c.peakDb)), channel: best.i, ...(alt ? { alt } : {}) });
     });
   });
 }
@@ -147,19 +215,100 @@ export function audioPreview(path: string, startSec: number, durSec: number, tim
   return decode(path, Math.max(0, startSec), Math.max(0.01, durSec), ['-ac', '1', '-ar', String(PREVIEW_SR)], PREVIEW_SR, 1, timing);
 }
 
+// Волна всего клипа считается потоком по 80 сэмплов (100 точек/с), чтобы на длинных записях не держать в RAM гигабайты PCM.
+function streamWaveform(path: string, first: number, copy: boolean): Promise<Uint8Array | null> {
+  return new Promise((resolve) => {
+    const hop = Math.round(AUDIO_SAMPLE_RATE / WAVE_RATE);
+    const out: number[] = [];
+    let inBucket = 0;
+    let peak = 0;
+    const pushPeak = (p: number) => {
+      const db = p > 0 ? 20 * Math.log10(p) : -200;
+      out.push(Math.round(Math.max(0, Math.min(1, (db - WAVE_FLOOR_DB) / -WAVE_FLOOR_DB)) * 255));
+    };
+    const silenceSamples = Math.max(0, Math.round(first * AUDIO_SAMPLE_RATE));
+    const wholeSilence = Math.floor(silenceSamples / hop);
+    for (let i = 0; i < wholeSilence; i++) out.push(0);
+    inBucket = silenceSamples % hop;
+    const from = Math.max(0, first) - (copy ? first : 0);
+    const { input, output } = seekArgs(from, null);
+    const child = spawnTool('ffmpeg', ['-v', 'error', ...input, '-i', path, ...output, '-vn', '-ac', '1', '-ar', String(AUDIO_SAMPLE_RATE), '-f', 'f32le', 'pipe:1']);
+    let rest: Buffer = Buffer.alloc(0);
+    let anySample = false;
+    let settled = false;
+    const done = (res: Uint8Array | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(res);
+    };
+    const kill = () => {
+      try { child.kill('SIGKILL'); } catch { /* ignore */ }
+      done(null);
+    };
+    let timer = setTimeout(kill, STREAM_IDLE_MS);
+    const bump = () => {
+      clearTimeout(timer);
+      timer = setTimeout(kill, STREAM_IDLE_MS);
+    };
+    child.stderr.on('data', () => bump());
+    child.stdout.on('data', (d: Buffer) => {
+      bump();
+      const buf = rest.length ? Buffer.concat([rest, d]) : d;
+      const usable = Math.floor(buf.length / 4) * 4;
+      rest = buf.subarray(usable);
+      if (!usable) return;
+      const samples = new Float32Array(buf.buffer.slice(buf.byteOffset, buf.byteOffset + usable));
+      if (samples.length) anySample = true;
+      for (let i = 0; i < samples.length; i++) {
+        const v = Math.abs(samples[i]);
+        if (v > peak) peak = v;
+        if (++inBucket >= hop) {
+          pushPeak(peak);
+          peak = 0;
+          inBucket = 0;
+        }
+      }
+    });
+    child.on('error', () => done(null));
+    child.on('close', (code) => {
+      if (code !== 0 || !anySample) return done(null);
+      if (inBucket > 0) pushPeak(peak);
+      done(new Uint8Array(out));
+    });
+  });
+}
+
 // Волна всего клипа для таймлинии. Считается один раз на клип и хранится, пока программа открыта.
 export async function audioWaveform(path: string, timing?: AudioTiming): Promise<Uint8Array | null> {
-  const hit = waves.get(path);
+  const first = timing?.start ?? 0;
+  const copy = timing?.copy ? 1 : 0;
+  const key = `${path}|${first.toFixed(3)}|${copy}`;
+  const hit = waves.get(key);
   if (hit) return hit;
-  const samples = await decode(path, 0, null, ['-ac', '1', '-ar', String(AUDIO_SAMPLE_RATE)], AUDIO_SAMPLE_RATE, 1, timing);
-  if (!samples) return null;
-  const peaks = waveformPeaks(samples, AUDIO_SAMPLE_RATE);
-  waves.set(path, peaks);
-  return peaks;
+  const existing = waveInflight.get(key);
+  if (existing) return existing;
+  const job = streamWaveform(path, first, copy === 1).then((peaks) => {
+    if (peaks) {
+      if (waves.size >= WAVE_CACHE_LIMIT) waves.delete(waves.keys().next().value!);
+      waves.set(key, peaks);
+    }
+    return peaks;
+  }).finally(() => {
+    waveInflight.delete(key);
+  });
+  waveInflight.set(key, job);
+  return job;
 }
 
 // Новый проект: прочитанный звук и волны старого больше не нужны.
 export function clearAudioCaches(): void {
   featCache.clear();
+  featInflight.clear();
   waves.clear();
+  waveInflight.clear();
+  wholeGeneration += 1;
+  wholeCache.clear();
+  wholeInflight.clear();
+  wholeBytes = 0;
 }

@@ -13,9 +13,11 @@ export function materialSec(cam: Camera): number {
 
 export const isAudioOnly = (cam: Camera) => cam.clips.length > 0 && cam.clips.every((c) => !c.hasVideo);
 
-export function trackOrder<T extends Camera>(cameras: T[]): T[] {
+// byMaterial = false — пользователь отказался расставлять дорожки по продолжительности (окно перед синхронизацией):
+// дорожки идут в том порядке, в каком их добавили; пустые — по-прежнему внизу, у кнопок «+ Камера» и «+ Звук».
+export function trackOrder<T extends Camera>(cameras: T[], byMaterial = true): T[] {
   return cameras
     .map((c, i) => ({ c, i, audio: isAudioOnly(c) ? 1 : 0, empty: c.clips.length ? 0 : 1, sec: materialSec(c) }))
-    .sort((x, y) => x.empty - y.empty || x.audio - y.audio || x.sec - y.sec || x.i - y.i)
+    .sort((x, y) => x.empty - y.empty || (byMaterial ? x.audio - y.audio || x.sec - y.sec : 0) || x.i - y.i)
     .map((x) => x.c);
 }

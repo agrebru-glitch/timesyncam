@@ -128,7 +128,8 @@ export async function collectPaths(paths: string[]): Promise<Collected> {
     if (st?.isFile()) {
       folders.add(dirname(p));
       const name = basename(p);
-      const known = addFile(p, PROXY_DIRS.test(basename(dirname(p))), true, found, needsSdk);
+      const inProxyDir = dirname(p).split(/[\\/]/).some((part) => PROXY_DIRS.test(part));
+      const known = addFile(p, inProxyDir, true, found, needsSdk);
       if (!known && !name.startsWith('.') && !SIDECAR_EXT.has(extname(name).toLowerCase())) skipped.push(p);
     } else if (st?.isDirectory()) {
       folders.add(p);
@@ -181,9 +182,11 @@ export async function scanPaths(paths: string[], onProgress: (done: number, tota
           unreadable.push(item.path);
         } else {
           // XML Sony — рядом с клипом (его мог поправить и сам пользователь), а если его потеряли при копировании
-          // или переименовании — тот же XML внутри самого MP4.
+          // или переименовании — тот же XML внутри самого MP4. Ошибка чтения сайдкара не отменяет сам клип.
           const xmlPath = await findSonyXml(item.path, siblings);
-          const xml = xmlPath ? await readFile(xmlPath, 'utf8') : isXavc(pr) ? await readEmbeddedSonyXml(item.path) : null;
+          let xml: string | null = null;
+          if (xmlPath) xml = await readFile(xmlPath, 'utf8').catch(() => null);
+          if (!xml && isXavc(pr)) xml = await readEmbeddedSonyXml(item.path).catch(() => null);
           const sony = xml ? parseSonyXml(xml) : null;
           clips.push(buildClipMeta({
             id: hashId(item.path),

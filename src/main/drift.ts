@@ -1,9 +1,10 @@
 // Выровненная копия звука: запись растягивается на найденный ход часов и проверяется по звуку.
 // Копия пишется под временным именем и получает настоящее только после проверки — неудачная удаляется,
 // исходные файлы не меняются никогда.
-import { once } from 'node:events';
-import { mkdir, rename, rm } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { constants } from 'node:fs';
+import { copyFile, link, mkdir, open, rm } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { dirname, extname, join } from 'node:path';
 import { Stretcher } from '../core/resample.ts';
 import { FINE_SR, gccPhat } from '../core/audioFeatures.ts';
 import { CHECK_LEN, CHECK_OFFSET, judgeCopy } from '../core/driftExport.ts';
@@ -38,31 +39,77 @@ async function render(job: DriftJob, outPath: string, onProgress: (frac: number)
   const dec = spawnTool('ffmpeg', ['-v', 'error', '-i', job.path, '-map', '0:a:0', '-f', 'f32le', '-acodec', 'pcm_f32le', 'pipe:1']);
   const enc = spawnTool('ffmpeg', ['-v', 'error', '-y', '-f', 'f32le', '-ar', String(sr), '-ac', String(ch), '-i', 'pipe:0', '-c:a', pcmCodec(stream.codec_name), '-write_bext', '1', '-rf64', 'auto', ...meta, '-f', 'wav', outPath]);
   let encErr = '';
-  enc.stderr.on('data', (d: Buffer) => (encErr += d.toString()));
+  let pipeError: Error | null = null;
+  enc.stderr.on('data', (d: Buffer) => {
+    if (encErr.length < 4000) encErr += d.toString();
+  });
   dec.stderr.on('data', () => {});
-  const encDone = once(enc, 'close');
-  const decDone = once(dec, 'close');
+  const waitClose = (child: typeof enc) => new Promise<number | null>((resolve) => {
+    child.once('error', (e) => {
+      pipeError ??= e;
+      resolve(null);
+    });
+    child.once('close', (code) => resolve(code));
+  });
+  const encDone = waitClose(enc);
+  const decDone = waitClose(dec);
+  enc.stdin.on('error', (e) => { pipeError ??= e; });
   const st = new Stretcher(ch, job.ratio);
   let rest = Buffer.alloc(0);
   let frames = 0;
+  let finished = false;
   const write = async (f: Float32Array) => {
-    if (f.length && !enc.stdin.write(Buffer.from(f.buffer, f.byteOffset, f.byteLength))) await once(enc.stdin, 'drain');
+    if (!f.length) return;
+    if (pipeError || enc.stdin.destroyed || enc.stdin.writableEnded) throw pipeError ?? new Error('поток записи закрыт');
+    if (enc.stdin.write(Buffer.from(f.buffer, f.byteOffset, f.byteLength))) return;
+    await new Promise<void>((resolve, reject) => {
+      if (pipeError || enc.stdin.destroyed || enc.stdin.writableEnded) return reject(pipeError ?? new Error('поток записи закрыт'));
+      const cleanup = () => {
+        enc.stdin.off('drain', onDrain);
+        enc.stdin.off('close', onFail);
+        enc.stdin.off('error', onFail);
+        enc.off('close', onFail);
+      };
+      const onDrain = () => { cleanup(); resolve(); };
+      const onFail = (e?: unknown) => {
+        cleanup();
+        reject(e instanceof Error ? e : (pipeError ?? new Error('поток записи закрыт')));
+      };
+      enc.stdin.once('drain', onDrain);
+      enc.stdin.once('close', onFail);
+      enc.stdin.once('error', onFail);
+      enc.once('close', onFail);
+    });
   };
-  for await (const chunk of dec.stdout as AsyncIterable<Buffer>) {
-    const buf = rest.length ? Buffer.concat([rest, chunk]) : chunk;
-    const usable = buf.length - (buf.length % (4 * ch));
-    rest = Buffer.from(buf.subarray(usable));
-    if (!usable) continue;
-    const floats = new Float32Array(buf.buffer.slice(buf.byteOffset, buf.byteOffset + usable));
-    frames += floats.length / ch;
-    await write(st.push(floats));
-    onProgress(Math.min(1, frames / total));
+  try {
+    for await (const chunk of dec.stdout as AsyncIterable<Buffer>) {
+      if (pipeError) throw pipeError;
+      const buf = rest.length ? Buffer.concat([rest, chunk]) : chunk;
+      const usable = buf.length - (buf.length % (4 * ch));
+      rest = Buffer.from(buf.subarray(usable));
+      if (!usable) continue;
+      const floats = new Float32Array(buf.buffer.slice(buf.byteOffset, buf.byteOffset + usable));
+      frames += floats.length / ch;
+      await write(st.push(floats));
+      onProgress(Math.min(1, frames / total));
+    }
+    await write(st.finish(frames));
+    enc.stdin.end();
+    const [decCode, encCode] = await Promise.all([decDone, encDone]);
+    if (pipeError || decCode !== 0 || encCode !== 0) {
+      const msg = (pipeError as Error | null)?.message;
+      throw new Error(`ffmpeg: ${encErr.trim().split('\n').pop() || msg || 'ошибка записи'}`);
+    }
+    finished = true;
+    return { durationSec: Stretcher.outputFrames(frames, job.ratio) / sr };
+  } finally {
+    if (!finished) {
+      enc.stdin.destroy();
+      try { dec.kill('SIGKILL'); } catch { /* ignore */ }
+      try { enc.kill('SIGKILL'); } catch { /* ignore */ }
+      await Promise.allSettled([decDone, encDone]);
+    }
   }
-  await write(st.finish(frames));
-  enc.stdin.end();
-  const [[decCode], [encCode]] = await Promise.all([decDone, encDone]);
-  if (decCode !== 0 || encCode !== 0) throw new Error(`ffmpeg: ${encErr.trim().split('\n').pop() ?? 'ошибка записи'}`);
-  return { durationSec: Stretcher.outputFrames(frames, job.ratio) / sr };
 }
 
 const CHECK_CONFIDENCE = 8; // для проверки — строже, чем в сверке: пики 6–7 в гулком зале бывают ложными
@@ -100,7 +147,7 @@ export async function verifyCopy(path: string, checks: DriftCheck[]): Promise<{ 
 }
 
 // В Windows только что записанный файл бывает занят ещё долю секунды — антивирусом или уходящим ffmpeg:
-// переименование тогда падает с EBUSY/EPERM. Пробуем ещё раз, до двух секунд.
+// публикация копии тогда падает с EBUSY/EPERM. Пробуем ещё раз, до двух секунд.
 async function settle(op: () => Promise<void>): Promise<void> {
   for (let i = 0; ; i++) {
     try {
@@ -115,11 +162,30 @@ async function settle(op: () => Promise<void>): Promise<void> {
 
 interface Pending {
   job: DriftJob;
-  part: string;
+  part?: string;
   outPath: string;
   durationSec?: number;
   verdict: CheckVerdict;
   error?: string;
+}
+
+async function publishCopy(part: string, preferred: string): Promise<string> {
+  const ext = extname(preferred);
+  const stem = preferred.slice(0, -ext.length);
+  for (let n = 1; ; n++) {
+    const path = n === 1 ? preferred : `${stem} (${n})${ext}`;
+    try {
+      try {
+        await link(part, path);
+      } catch (e) {
+        if (!['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EXDEV'].includes((e as NodeJS.ErrnoException).code ?? '')) throw e;
+        await settle(() => copyFile(part, path, constants.COPYFILE_EXCL));
+      }
+      return path;
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
+    }
+  }
 }
 
 // Все копии: растянуть, проверить, решить, переименовать или удалить. Копия файла без общего звука с камерами
@@ -129,15 +195,22 @@ export async function renderDriftCopies(jobs: DriftJob[], outDir: string, onProg
   const pending: Pending[] = [];
   for (const [i, job] of jobs.entries()) {
     const outPath = join(outDir, job.outName);
-    const part = `${outPath}.part`;
+    let part: string | undefined;
     try {
       await mkdir(dirname(outPath), { recursive: true });
+      const tempPath = `${outPath}.${randomUUID()}.part`;
+      const file = await open(tempPath, 'wx');
+      part = tempPath;
+      await file.close();
       const { durationSec } = await render(job, part, (f) => onProgress(i + f * 0.9));
       const verdict = judgeCopy(await verifyCopy(part, job.checks));
       pending.push({ job, part, outPath, durationSec, verdict });
     } catch (e) {
-      await rm(part, { force: true }).catch(() => {});
-      pending.push({ job, part, outPath, verdict: { ok: false, checked: 0, worst: null, spread: null }, error: e instanceof Error ? e.message : String(e) });
+      if (part !== undefined) {
+        const tempPath = part;
+        await settle(() => rm(tempPath, { force: true })).catch(() => {});
+      }
+      pending.push({ job, outPath, verdict: { ok: false, checked: 0, worst: null, spread: null }, error: e instanceof Error ? e.message : String(e) });
     }
     onProgress(i + 1);
   }
@@ -147,18 +220,19 @@ export async function renderDriftCopies(jobs: DriftJob[], outDir: string, onProg
     const bySibling = !p.verdict.ok && !p.error && p.verdict.checked === 0 && verified.has(`${p.job.deviceId}|${p.job.ratio}`);
     const ok = (p.verdict.ok || bySibling) && p.durationSec !== undefined;
     const base = { clipId: p.job.clipId, checked: p.verdict.checked, residualMs: p.verdict.worst === null ? null : p.verdict.worst * 1000, spreadMs: p.verdict.spread === null ? null : p.verdict.spread * 1000 };
-    if (!ok) {
-      await rm(p.part, { force: true }).catch(() => {});
+    const part = p.part;
+    if (!ok || !part) {
+      if (part) await settle(() => rm(part, { force: true })).catch(() => {});
       results.push({ ...base, ok: false, reason: p.error ? `ffmpeg: ${p.error}` : p.verdict.reason });
       continue;
     }
     try {
-      await settle(() => rm(p.outPath, { force: true }));
-      await settle(() => rename(p.part, p.outPath));
-      results.push({ ...base, ok: true, outPath: p.outPath, durationSec: p.durationSec, ...(bySibling ? { reason: 'общего звука с камерами нет — ход часов проверен по другой записи того же устройства' } : {}) });
+      const outPath = await publishCopy(part, p.outPath);
+      results.push({ ...base, ok: true, outPath, durationSec: p.durationSec, ...(bySibling ? { reason: 'общего звука с камерами нет — ход часов проверен по другой записи того же устройства' } : {}) });
     } catch (e) {
-      await rm(p.part, { force: true }).catch(() => {});
       results.push({ ...base, ok: false, reason: e instanceof Error ? e.message : String(e) });
+    } finally {
+      await settle(() => rm(part, { force: true })).catch(() => {});
     }
   }
   return results;
