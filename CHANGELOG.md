@@ -2,7 +2,7 @@
 
 Формат — [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/), версии — [семантические](https://semver.org/lang/ru/).
 
-## [0.5.5-beta.8] — бета для тестеров
+## [0.5.6]
 
 Только Windows.
 
