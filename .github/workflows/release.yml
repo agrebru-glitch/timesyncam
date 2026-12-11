@@ -8,6 +8,7 @@ name: Релиз
 # - Запуск вручную (Actions → Релиз → Run workflow) собирает выбранную ветку: новую версию выпускает
 #   с меткой на собранном коммите, а в уже существующий релиз докладывает сборки (например, новую платформу).
 #   Метка должна совпадать с версией в package.json.
+# - Ручной запуск с verify_only проверяет сборки и сохраняет артефакты в Actions.
 # - В pull request, который меняет сборку, — только сборка и проверка, без релиза.
 # - Текст релиза берётся из .github/release-notes/<метка>.md, если такой файл есть.
 on:
@@ -24,6 +25,10 @@ on:
       tag:
         description: 'Релиз, в который положить сборки (например, v0.3.0)'
         required: true
+      verify_only:
+        description: 'Проверить сборку без публикации'
+        type: boolean
+        default: false
       mac:
         description: 'Собрать и версию для macOS'
         type: boolean
@@ -41,7 +46,9 @@ jobs:
     runs-on: windows-latest
     env:
       GH_TOKEN: ${{ github.token }}
-      FFMPEG_ASSET: ffmpeg-n9.0-latest-win64-lgpl-shared-9.0.zip
+      FFMPEG_TAG: autobuild-2026-11-27-12-42
+      FFMPEG_ASSET: ffmpeg-n9.0.2-982-g836df4e858-win64-lgpl-shared-9.0.zip
+      FFMPEG_SHA256: ab4b0718084667b20f8f83b6c32e3f5d5c1b14274fffdb3b24da0eb62a7b1460
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-node@v5
@@ -54,8 +61,12 @@ jobs:
       - name: FFmpeg (LGPL, BtbN)
         shell: pwsh
         run: |
-          gh release download latest -R BtbN/FFmpeg-Builds -p $env:FFMPEG_ASSET -D ffmpeg-dl
-          Expand-Archive ffmpeg-dl/$env:FFMPEG_ASSET -DestinationPath ffmpeg-dl/x
+          gh release download $env:FFMPEG_TAG -R FFmpeg-Builds/FFmpeg-Builds -p $env:FFMPEG_ASSET -D ffmpeg-dl
+          if ($LASTEXITCODE -ne 0) { throw 'Не удалось скачать закреплённый архив FFmpeg' }
+          $archive = Join-Path ffmpeg-dl $env:FFMPEG_ASSET
+          $actual = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash
+          if ($actual -ne $env:FFMPEG_SHA256) { throw "SHA-256 архива FFmpeg не совпадает. Получен $actual" }
+          Expand-Archive -LiteralPath $archive -DestinationPath ffmpeg-dl/x
           $src = Get-ChildItem ffmpeg-dl/x -Directory | Select-Object -First 1
           New-Item -ItemType Directory -Force bin, build/licenses | Out-Null
           Get-ChildItem "$($src.FullName)/bin" | Where-Object Name -ne 'ffplay.exe' | Copy-Item -Destination bin
@@ -185,7 +196,7 @@ jobs:
   release:
     name: Релиз на GitHub
     needs: [windows, macos]
-    if: ${{ !cancelled() && github.event_name != 'pull_request' && needs.windows.result == 'success' && contains(fromJSON('["success", "skipped"]'), needs.macos.result) }}
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && !inputs.verify_only && needs.windows.result == 'success' && contains(fromJSON('["success", "skipped"]'), needs.macos.result) }}
     runs-on: ubuntu-latest
     env:
       GH_TOKEN: ${{ github.token }}
