@@ -5,6 +5,7 @@ on:
     branches: [main]
     paths:
       - 'site/**'
+      - '.github/tests/motion.cjs'
       - '.github/workflows/pages.yml'
   workflow_dispatch:
 
@@ -23,6 +24,18 @@ jobs:
         with:
           persist-credentials: false
       - run: node --check site/scene.js
+      - name: Check WebGL motion on desktop and mobile
+        timeout-minutes: 4
+        run: |
+          npm install --prefix "$RUNNER_TEMP/qa" --no-audit --no-fund playwright@1.56.1
+          python3 -m http.server 8080 --bind 127.0.0.1 --directory site &
+          NODE_PATH="$RUNNER_TEMP/qa/node_modules" node .github/tests/motion.cjs
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: motion
+          path: motion/
+          retention-days: 3
       - uses: actions/upload-pages-artifact@v5
         with:
           path: site
