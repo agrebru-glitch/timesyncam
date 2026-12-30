@@ -21,11 +21,15 @@
 // клипа, p — ход часов его устройства в миллионных. Окно, где момент uc клипа c совпал с моментом ud клипа d, —
 // уравнение Sd − Sc + pd·ud·10⁻⁶ − pc·uc·10⁻⁶ = uc − ud, линейное по неизвестным.
 import { roughClock } from './clipMeta.ts';
+import { defaultTimelineRate } from './fcp7.ts';
+import { frameDuration } from './timecode.ts';
 import { isTrackTwin } from './sync.ts';
+import { recheckWave } from './wideWave.ts';
 import type { Camera, ClipMeta, Issue, SyncResult } from './types.ts';
 import { FEAT_RATE, FINE_SR, gccPhat, hasAttacks, poolFeatures, sliceFeatures } from './audioFeatures.ts';
 import type { Features } from './audioFeatures.ts';
 import { SILENCE_DB } from './audioSync.ts';
+import { clockLinks, DRIFT_EFFECT, type ClockLink, type ClockPoint } from './driftPairs.ts';
 import type { AudioFetch, AudioPiece, DriftEstimate } from './audioSync.ts';
 import { formatDurationHuman, pluralRu } from './format.ts';
 
@@ -47,6 +51,7 @@ const FINE_RANGE = 0.02;
 const FINE_CONFIDENCE = 6; // пик GCC-PHAT во столько раз выше фона; согласие точек проверяет общий расчёт
 // Точек точной сверки на клип — вдоль всего клипа: по ним виден ход часов и сбой тайм-кода. Сколько — по размеру
 // съёмки: на малой (12 клипов) по три точки не хватало, чтобы отличить сбой тайм-кода камеры от хода рекордера.
+const CLOCK_CONFIDENCE = 8; // для запрета поправки по связи с другим устройством нужен более ясный пик
 const FINE_PER_CLIP = { min: 3, max: 12 };
 const FINE_TOTAL = 900; // и не больше 900 на всю съёмку — каждая точка читает звук с диска
 const SIGMA_FINE = 0.001;
@@ -58,7 +63,6 @@ const ECHO_FINE = 0.7;
 // Отражение ближе 10 мс (от пола и стен у самого микрофона — 4–6 мс) — не эхо зала: точка берётся. У камеры
 // на штативе такое отражение почти в каждой точке, ошибиться на нём можно лишь на доли кадра.
 const NEAR_ECHO = 0.01;
-export const FRAME_LIMIT = 0.035; // хуже — уже заметно глазу: точность камеры хуже кадра — предупреждаем
 const HUBER = 2.5;
 const OUTLIER = 6; // измерение дальше шести своих погрешностей от общего решения — ложное
 // Слабая привязка клипа к месту после сборки: держит клипы без общего звука, а общий сдвиг всей съёмки
@@ -75,7 +79,6 @@ const LINK = { rigid: 0.0005, tc: 0.4, bwf: 0.6, chain: 1, clock: 2 } as const;
 const HOLD = LINK.rigid;
 const TWIN_SIGMA = 0.00002; // дорожки одного дубля — сэмпл в сэмпл (1 сэмпл при 48 кГц)
 const BREAK = 0.025;
-const DRIFT_EFFECT = 0.015; // ход часов, сдвигающий края записи больше чем на 15 мс, стоит выравнивать
 const SPLIT_SIZES = [2 ** 31, 2 ** 32]; // рекордеры режут длинную запись на файлы по 2 и 4 ГБ
 // Файл, на котором рекордер разрезал длинную запись по размеру: следующий файл продолжает её без паузы.
 export const cutBySize = (c: ClipMeta) => !c.hasVideo && SPLIT_SIZES.some((s) => c.sizeBytes <= s && c.sizeBytes >= s * 0.995);
@@ -100,6 +103,7 @@ interface Item {
 }
 
 interface Row {
+  windowSec?: number;
   terms: { key: string; c: number }[];
   rhs: number;
   sigma: number;
@@ -112,11 +116,19 @@ interface Row {
 }
 
 export interface RefineInput {
+  onFineProgress?: (done: number, total: number) => void;
+  roughPairs?: [string, string][];
+  spectral?: AudioFetch['spectral'];
+  shouldAbort?: () => boolean;
   cameras: Camera[];
   coarse: SyncResult;
   corrections: Record<string, number>;
   feats: Map<string, AudioPiece | null>;
   samples: AudioFetch['samples'];
+  fineCache?: {
+    key: NonNullable<AudioFetch['sampleKey']>;
+    peaks: Map<string, NonNullable<ReturnType<typeof gccPhat>>>;
+  };
   isEnabled: (cameraId: string) => boolean;
   fixedClips: Set<string>; // клипы с жёсткой опорой: тайм-код, отмеченный точным, общий тайм-код
   softClips?: Map<string, number>; // клипы с опорой по экрану синхронизации: место держится с этой погрешностью, секунды
@@ -136,6 +148,7 @@ export interface RefinePoint {
 }
 
 export interface RefineResult {
+  clockLinks?: ClockLink[];
   corrections: Record<string, number>;
   drift: DriftEstimate[];
   issues: Issue[];
@@ -143,6 +156,7 @@ export interface RefineResult {
   confirmed: Set<string>; // измерения согласны с итоговым местом клипа, а не только участвовали в расчёте
   points: RefinePoint[]; // согласные звуковые точки уточнения для отображения прицеливания
   accuracy: Record<string, number>; // погрешность места клипа, секунды (без расстояния до сцены)
+  rough: Set<string>; // спорная опора или погрешность не меньше кадра таймлинии
   deviceAccuracy: Map<string, number>; // типичная погрешность клипов устройства
 }
 
@@ -162,10 +176,15 @@ function median(v: number[]): number {
   return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
 }
 
-async function pool<T>(items: T[], limit: number, fn: (x: T) => Promise<void>): Promise<void> {
+async function pool<T>(items: T[], limit: number, fn: (x: T) => Promise<void>, progress?: RefineInput['onFineProgress']): Promise<void> {
   let next = 0;
+  let done = 0;
+  progress?.(0, items.length);
   await Promise.all(Array.from({ length: Math.min(limit, items.length) }, async () => {
-    while (next < items.length) await fn(items[next++]);
+    while (next < items.length) {
+      await fn(items[next++]);
+      progress?.(++done, items.length);
+    }
   }));
 }
 
@@ -452,6 +471,76 @@ export async function refineClips(input: RefineInput): Promise<RefineResult> {
   // Сначала связи свободны — видно, где клипы по звуку отходят от тайм-кода и «встык»; где отход мал, связь
   // становится жёсткой, и всё решается ещё раз.
   let valFree = new Map<string, number>(); // решение со свободными связями — вокруг него ищет точная сверка
+  const inferredBreaks = new Set<Row>();
+  // Малый разброс между устройствами не исключает общего смещения. Считаем
+  // каждое устройство один раз, даже если у рекордера есть резервный файл.
+  type WindowVote = { at: number; delta: number; ref: Item; fine: boolean };
+  const ambiguous = new Map<Item, number>();
+  const conflicts = (rows: Row[], checkPairs = false) => {
+    const held = new Set<Item>();
+    if (checkPairs) {
+      ambiguous.clear();
+      for (const l of links) {
+        if (l.sigma !== HOLD || l.link!.kind !== 'tc') continue;
+        held.add(l.link!.a);
+        held.add(l.link!.b);
+      }
+    }
+    const votes = new Map<Item, Map<string, WindowVote[]>>();
+    for (const r of rows) {
+      if (!r.pair || !r.at) continue;
+      const residual = linkDev(r);
+      for (const i of [0, 1]) {
+        const it = r.pair[i];
+        const ref = r.pair[1 - i];
+        if (!it.free || !it.clip.hasVideo || !it.clip.tc || it.device === ref.device) continue;
+        const byDevice = votes.get(it) ?? new Map<string, WindowVote[]>();
+        const windows = byDevice.get(ref.device) ?? [];
+        windows.push({ ref, fine: r.kind === 'fine', at: r.at[i], delta: i === 0 ? residual : -residual });
+        byDevice.set(ref.device, windows);
+        votes.set(it, byDevice);
+      }
+    }
+    const result = new Map<Item, number>();
+    for (const [it, partners] of votes) {
+      // Если после паузы две камеры слышат только друг друга, проверяем
+      // взаимное положение. Общий сдвиг такой пары остаётся неопределённым.
+      if (partners.size === 1 && held.has(it)) {
+        const [windows] = partners.values();
+        const other = windows[0].ref;
+        const back = votes.get(other);
+        if (!held.has(other) || back?.size !== 1 || !back.get(it.device)?.every((w) => w.ref === it)) continue;
+        if (windows.some((w) => w.ref !== other)) continue;
+        const points = windows.filter((w) => w.fine).sort((a, b) => a.at - b.at);
+        if (points.length < 3) continue;
+        const delta = median(points.map((w) => w.delta));
+        if (Math.abs(delta) <= BREAK || Math.abs(delta) > 0.1) continue;
+        let end = -Infinity;
+        let count = 0;
+        for (const w of points) {
+          if (w.at < end || Math.abs(w.delta - delta) > OUTLIER * SIGMA_FINE) continue;
+          count++;
+          end = w.at + FINE_LEN;
+        }
+        if (count >= 3) {
+          ambiguous.set(it, Math.abs(delta));
+          ambiguous.set(other, Math.abs(delta));
+        }
+      }
+      if (partners.size < 2) continue;
+      const shifts: number[] = [];
+      for (const windows of partners.values()) {
+        if (!windows.some((w) => Math.abs(w.at - windows[0].at) >= 1)) continue;
+        shifts.push(median(windows.map((w) => w.delta)));
+      }
+      if (shifts.length < 2) continue;
+      const delta = median(shifts);
+      const agree = shifts.filter((v) => Math.abs(v - delta) <= KEEP_AGREE / 2 && Math.abs(v) > BREAK);
+      if (agree.length >= 2 && agree.length * 3 >= shifts.length * 2) result.set(it, delta);
+    }
+    return result;
+  };
+  let unresolved = new Map<Item, number>();
   const solveAll = (rows: Row[]) => {
     for (const l of links) if (holdable(l)) l.sigma = LINK[l.link!.kind];
     solveStages(rows);
@@ -461,9 +550,36 @@ export async function refineClips(input: RefineInput): Promise<RefineResult> {
     const chi = live.reduce((s, r) => s + ((r.terms.reduce((a, t) => a + t.c * (val.get(t.key) ?? 0), 0) - r.rhs) / r.sigma) ** 2, 0);
     const unknowns = items.filter((it) => it.free).length + rated.size;
     const scale = Math.sqrt(Math.max(1, chi / Math.max(1, live.length - unknowns)));
+    // Один промежуточный клип без замера делит скачок на две малые
+    // поправки. Через несколько непроверенных стыков границу не угадываем.
+    inferredBreaks.clear();
+    const refs = new Map<Item, Set<string>>();
+    const strong = new Set<Item>();
+    for (const r of live) {
+      const [x, y] = r.pair!;
+      for (const [it, ref] of [[x, y], [y, x]]) {
+        const devices = refs.get(it) ?? new Set<string>();
+        devices.add(ref.device);
+        refs.set(it, devices);
+        if (devices.size >= 2 || (r.score ?? 0) >= (r.kind === 'fine' ? 2 * FINE_CONFIDENCE : 0.25)) strong.add(it);
+      }
+    }
+    const pause = (r: Row) => r.link!.b.start0 - r.link!.a.start0 - r.link!.a.length;
+    for (let i = 1; i < links.length; i++) {
+      const left = links[i - 1];
+      const right = links[i];
+      const { a, b: middle, kind } = left.link!;
+      const { b } = right.link!;
+      if (kind !== 'tc' || right.link!.kind !== 'tc' || middle !== right.link!.a || refs.has(middle)) continue;
+      if (!a.clip.hasVideo || !b.clip.hasVideo || !strong.has(a) || !strong.has(b)) continue;
+      const dev = Math.abs(linkDev(left) + linkDev(right));
+      if (dev <= BREAK || dev > 0.1) continue;
+      const sd = scale * Math.sqrt(Math.max(0, varianceOf([...left.terms, ...right.terms])));
+      if (dev > 4 * sd) inferredBreaks.add(pause(left) > pause(right) ? left : right);
+    }
     let held = 0;
     for (const l of links) {
-      if (!holdable(l)) continue;
+      if (!holdable(l) || inferredBreaks.has(l)) continue;
       const sd = scale * Math.sqrt(Math.max(0, varianceOf(l.terms)));
       if (Math.abs(linkDev(l)) < Math.max(BREAK, 4 * sd)) {
         l.sigma = HOLD;
@@ -471,6 +587,23 @@ export async function refineClips(input: RefineInput): Promise<RefineResult> {
       }
     }
     if (held) solveStages(rows);
+    // Проверяем также замеры, отброшенные только после фиксации. Если несколько
+    // устройств против, возвращаем мягкую связь и заново решаем по тем же данным.
+    unresolved = conflicts(live, true);
+    const disputed = (it: Item) => unresolved.has(it) || ambiguous.has(it);
+    let retry = false;
+    for (const l of links) {
+      const { kind, a, b } = l.link!;
+      if (kind !== 'tc' || l.sigma !== HOLD || (!disputed(a) && !disputed(b))) continue;
+      l.sigma = LINK.tc;
+      retry = true;
+    }
+    if (retry) {
+      for (const r of live) r.out = false;
+      for (const [k, v] of valFree) val.set(k, v);
+      solveStages(rows);
+      unresolved = conflicts(live);
+    }
   };
 
   // Измерения: окна звука между парами клипов, звучащих одновременно.
@@ -521,7 +654,7 @@ export async function refineClips(input: RefineInput): Promise<RefineResult> {
         // Пик у края окна поиска — не замер: настоящий может быть за краем, а этот — его склон.
         if (!m || m.score < pass.score || m.ratio < pass.ratio || Math.abs(m.lag) > M - 1.5) continue;
         const ud = (j0 + M + m.lag) / R;
-        got.push({ row: measureRow(c, d, i0 / R, ud, m.echo >= ECHO_COARSE ? 4 * pass.sigma : pass.sigma, 'meas', m.score), T, dev: ud - q / R });
+        got.push({ row: { windowSec: W, ...measureRow(c, d, i0 / R, ud, m.echo >= ECHO_COARSE ? 4 * pass.sigma : pass.sigma, 'meas', m.score) }, T, dev: ud - q / R });
       }
       if (!got.length) return [];
       // Согласие окон пары: ложный пик далёк от остальных. Ход часов даёт наклон — сравниваем с прямой.
@@ -641,22 +774,99 @@ export async function refineClips(input: RefineInput): Promise<RefineResult> {
   const off = Math.round(FINE_RANGE * FINE_SR);
   const echoOff = Math.round(ECHO_SPAN * FINE_SR);
   const failed = { edge: 0, weak: 0, echo: 0, bounds: 0 };
-  await pool(jobs.slice(0, FINE_TOTAL), 4, async ({ c, d, u }) => {
-    const T = freeStart(c) + u * freeRate(c);
-    const ud = (T - freeStart(d)) / freeRate(d);
+  // Выбор участка по готовым отпечаткам. Положение пары уже установлено в
+  // другом окне. Здесь можно заменить слабый фрагмент, но нельзя искать
+  // новую позицию клипа или добавить второе измерение того же звука.
+  const span = new Map<string, { first: number; last: number }>();
+  for (const r of rows) {
+    if (r.out || !r.pair || !r.at) continue;
+    const key = pairKey(...r.pair);
+    const t = freeStart(r.pair[0]) + r.at[0] * freeRate(r.pair[0]);
+    const s = span.get(key);
+    span.set(key, { first: Math.min(s?.first ?? t, t), last: Math.max(s?.last ?? t, t) });
+  }
+  const scheduled = jobs.slice(0, FINE_TOTAL);
+  const occupied = new Map<string, number>();
+  const cell = (key: string, t: number) => key + '|' + Math.round(t / STEP);
+  for (const { c, d, u } of scheduled) {
+    const t = freeStart(c) + u * freeRate(c);
+    occupied.set(cell(pairKey(c, d), t), t);
+  }
+  let switched = 0;
+  let moved = 0;
+  const select = (c: Item, d: Item, u: number) => {
+    const key = pairKey(c, d);
+    const chosen = pairChannel.get(key);
+    const main = (it: Item) => it.alt && chosen?.get(it.id) === it.alt.channel ? it.alt : { feat: it.feat!, channel: it.channel };
+    const x = main(c);
+    const y = main(d);
+    const t = freeStart(c) + u * freeRate(c);
+    const at = (time: number) => (time - freeStart(d)) / freeRate(d);
+    const initial = { u, ud: at(t), x, y };
+    const support = span.get(key);
+    if (!support || support.last - support.first < FINE_LEN) return initial;
+    const options = (it: Item, selected: typeof x) => it.alt ? [selected, selected === it.alt ? { feat: it.feat!, channel: it.channel } : it.alt] : [selected];
+    const pad = Math.round(FEAT_RATE * PASSES[1].search);
+    const len = FINE_LEN * FEAT_RATE;
+    for (const shift of [0, -FINE_LEN, FINE_LEN]) {
+      const time = t + shift;
+      const uc = u + shift / freeRate(c);
+      const ud = at(time);
+      if (uc < FINE_LEN / 2 || uc + FINE_LEN / 2 > c.length || ud < FINE_LEN / 2 + ECHO_SPAN || ud + FINE_LEN / 2 + ECHO_SPAN > d.length) continue;
+      if (shift && (cell(key, time) !== cell(key, t) || [-STEP, STEP].some((dt) => Math.abs((occupied.get(cell(key, time + dt)) ?? Infinity) - time) < FINE_LEN + 0.01))) continue;
+      let best = 0;
+      let pick = initial;
+      for (const a of options(c, x)) {
+        const target = sliceFeatures(a.feat, Math.round(uc * FEAT_RATE) - len / 2, len);
+        if (!hasAttacks(target)) continue;
+        for (const b of options(d, y)) {
+          const ref = sliceFeatures(b.feat, Math.round(ud * FEAT_RATE) - len / 2 - pad, len + 2 * pad);
+          if (!hasAttacks(ref)) continue;
+          const m = narrowCorr(target, ref, pad, pad, FEAT_RATE);
+          if (!m || Math.abs(m.lag) > FINE_RANGE * FEAT_RATE) continue;
+          if (!shift && a === x && b === y && m.score >= PASSES[1].score) return initial;
+          if (m.score < 0.25 || m.ratio < PASSES[1].ratio || m.echo >= ECHO_COARSE || m.score <= best) continue;
+          if (support.first + PASSES[0].win > time - FINE_LEN / 2 && support.last < time + FINE_LEN / 2) continue;
+          best = m.score;
+          pick = { u: uc, ud, x: a, y: b };
+        }
+      }
+      if (best) {
+        if (shift) moved++;
+        if (pick.x !== x || pick.y !== y) switched++;
+        occupied.set(cell(key, t), time);
+        return pick;
+      }
+    }
+    return initial;
+  };
+  await pool(scheduled, 4, async ({ c, d, u: original }) => {
+    const { u, ud, x: cx, y: cy } = select(c, d, original);
     const from = u - FINE_LEN / 2;
     const dFrom = ud - FINE_LEN / 2 - ECHO_SPAN;
     if (from < 0 || dFrom < 0 || from + FINE_LEN > c.length || dFrom + FINE_LEN + 2 * ECHO_SPAN > d.length) {
       failed.bounds++;
       return;
     }
-    const [x, y] = await Promise.all([
-      input.samples(c.clip, from, FINE_LEN, pairChannel.get(pairKey(c, d))?.get(c.id) ?? c.channel),
-      input.samples(d.clip, dFrom, FINE_LEN + 2 * ECHO_SPAN, pairChannel.get(pairKey(c, d))?.get(d.id) ?? d.channel),
-    ]);
-    if (!x || !y || x.length < FINE_SR * FINE_LEN * 0.9 || y.length < FINE_SR * FINE_LEN * 0.9) return;
-    // Сдвиг ищется в ±20 мс от уточнённого места, соперник-отражение — в ±120 мс.
-    const g = gccPhat(x, y, FINE_SR, echoOff, off, echoOff);
+    if (input.shouldAbort?.()) return;
+    const left = [c.clip, from, FINE_LEN, cx.channel] as const;
+    const right = [d.clip, dFrom, FINE_LEN + 2 * ECHO_SPAN, cy.channel] as const;
+    const cache = input.fineCache;
+    let key: string | undefined;
+    if (cache) {
+      const [a, b] = await Promise.all([cache.key(...left), cache.key(...right)]);
+      if (input.shouldAbort?.()) return;
+      if (a && b) key = JSON.stringify([a, b]);
+    }
+    let g = key ? cache?.peaks.get(key) : undefined;
+    if (!g) {
+      const [x, y] = await Promise.all([input.samples(...left), input.samples(...right)]);
+      if (!x || !y || x.length < FINE_SR * FINE_LEN * 0.9 || y.length < FINE_SR * FINE_LEN * 0.9) return;
+      // Сдвиг ищется в ±20 мс от уточнённого места, соперник-отражение — в ±120 мс.
+      g = gccPhat(x, y, FINE_SR, echoOff, off, echoOff) ?? undefined;
+      if (g && key && cache && cache.peaks.size < FINE_TOTAL &&
+          x.length === FINE_SR * left[2] && y.length === Math.round(FINE_SR * right[2])) cache.peaks.set(key, g);
+    }
     if (process.env?.TSC_REFINE_DEBUG) log(`  по волне ${c.clip.name}@${u.toFixed(0)} — ${d.clip.name}@${ud.toFixed(0)}: ${g ? `сдвиг ${(g.lag / FINE_SR * 1000).toFixed(1)} мс, уверенность ${g.confidence.toFixed(1)}, соперник ${g.rival.toFixed(2)} через ${((g.rivalLag - g.lag) / FINE_SR * 1000).toFixed(0)} мс` : 'нет'}`);
     // x[0] — момент from клипа c, совпадает с y[off + lag] — моментом dFrom + (off + lag)/sr клипа d.
     if (!g || g.confidence < FINE_CONFIDENCE) {
@@ -679,9 +889,49 @@ export async function refineClips(input: RefineInput): Promise<RefineResult> {
     for (const it of [c, d]) fineOk.set(it.id, (fineOk.get(it.id) ?? 0) + 1);
     // x[0] — момент from клипа c, совпадает с y[echoOff + lag] — моментом dFrom + (echoOff + lag)/sr клипа d.
     fine.push(measureRow(c, d, from, dFrom + (echoOff + g.lag) / FINE_SR, SIGMA_FINE, 'fine', g.confidence));
-  });
+  }, input.onFineProgress);
+  if (switched || moved) log(`локальный выбор: смен канала ${switched}, замен окон ${moved}`);
   audible.forEach(() => input.tick?.());
   log(`уточнение по волне: точек ${fine.length} из ${Math.min(jobs.length, FINE_TOTAL)}; не прошли: пик у края ±${FINE_RANGE * 1000} мс — ${failed.edge}, слабый пик — ${failed.weak}, эхо — ${failed.echo}, у края записи — ${failed.bounds}`);
+  // Обычные замеры имеют приоритет. Запасной поиск разрешён только
+  // для свободной пары без других клипов на тех же часах и без связей.
+  const rough = new Set<string>();
+  if (input.roughPairs?.length && input.spectral) {
+    const byId = new Map(audible.map(it => [it.id, it]));
+    const engaged = new Set<Item>();
+    for (const list of [rows, fine]) for (const r of list) {
+      if (r.pair) for (const it of r.pair) engaged.add(it);
+    }
+    for (const l of links) if (l.link) {
+      engaged.add(l.link.a);
+      engaged.add(l.link.b);
+    }
+    const abort = input.shouldAbort ?? (() => false);
+    for (const [a, b] of input.roughPairs) {
+      if (abort()) break;
+      const first = byId.get(a), second = byId.get(b);
+      if (!first || !second || [first, second].some(it =>
+        !it.free || input.softClips?.has(it.id) || input.exactClips.has(it.id) ||
+        engaged.has(it) || devices.get(it.device)?.length !== 1)) continue;
+      // Одинаковое направление при перестановке дорожек.
+      const [c, d] = [first, second].sort((x, y) => y.length - x.length || y.start0 - x.start0 ||
+        (x.clip.path < y.clip.path ? -1 : x.clip.path > y.clip.path ? 1 : 0));
+      const hit = await recheckWave(c, d, input.spectral, abort);
+      if (!hit || Math.abs(hit.mid) <= FINE_RANGE || abort()) continue;
+      log(`Повторная сверка по волне ${c.clip.name} — ${d.clip.name}: ${hit.agree.length} из ${hit.count}, поправка ${(-1000 * hit.mid).toFixed(2)} мс`);
+      // Измерения участвуют в общем решении. При большой поправке
+      // оставляем просьбу проверить стык даже при малом разбросе пиков.
+      if (Math.abs(hit.mid) > ECHO_SPAN) {
+        rough.add(c.id);
+        rough.add(d.id);
+      }
+      for (const p of hit.agree) {
+        const uc = hit.start - c.start0 + p.at;
+        const ud = hit.start - d.start0 + p.at + p.lag;
+        fine.push({ windowSec: hit.windowSec, ...measureRow(c, d, uc, ud, .003, 'fine', p.score) });
+      }
+    }
+  }
   rows = [...rows, ...fine];
   solveAll(rows);
 
@@ -721,13 +971,15 @@ export async function refineClips(input: RefineInput): Promise<RefineResult> {
 
   // Погрешность места каждого клипа — из трёх частей. Случайная — из общего решения, с поправкой на то, как
   // на деле разбросаны измерения (точки с эхом в нём уже весят меньше). Расхождение партнёров — если клип
-  // по-разному встаёт относительно разных записей: эхо, разное расстояние микрофонов до сцены. Ход часов, если
-  // звук не выравнивается, — расхождение к краям записи. Само расстояние до сцены по звуку не видно: звук идёт
+  // по-разному встаёт относительно разных записей: эхо, разное расстояние микрофонов до сцены. До проверки копии
+  // учитываем расхождение к краям оригинала. Само расстояние до сцены по звуку не видно: звук идёт
   // около 3 мс на метр, и камера вдали встаёт по звуку раньше своей картинки — это сюда не входит.
   const residualOf = (r: Row) => r.terms.reduce((s, tm) => s + tm.c * (val.get(tm.key) ?? 0), 0) - r.rhs;
   // Само участие строки в решении ещё не подтверждает место: противоположные грубые замеры могут удержать
   // клип на прежней догадке. Подтверждают его только строки, которые согласны с итогом в пределах своей точности.
   const confirmed = new Set(measured);
+  for (const it of unresolved.keys()) confirmed.delete(it.id);
+  for (const it of ambiguous.keys()) confirmed.delete(it.id);
   for (const r of used) {
     if (Math.abs(residualOf(r)) <= Math.max(KEEP_AGREE, 4 * r.sigma)) continue;
     for (const it of r.pair!) confirmed.delete(it.id);
@@ -761,8 +1013,8 @@ export async function refineClips(input: RefineInput): Promise<RefineResult> {
   const freeCount = items.filter((it) => it.free).length + rated.size;
   const chi = used.reduce((s, r) => s + (residualOf(r) / r.sigma) ** 2, 0);
   const scale = Math.sqrt(Math.max(1, chi / Math.max(1, used.length - freeCount)));
-  const applied = new Set(firstStats.filter((d) => d.reliable && finalStats.find((f) => f.device === d.device)!.edge > DRIFT_EFFECT).map((d) => d.device));
   const accuracy: Record<string, number> = {};
+  const frame = frameDuration(defaultTimelineRate(cameras));
   const VAR_LIMIT = 600; // точная дисперсия — решение системы на клип; на больших съёмках — для первых 600
   let counted = 0;
   const group = items.filter((it) => it.free && measured.has(it.id));
@@ -808,7 +1060,7 @@ export async function refineClips(input: RefineInput): Promise<RefineResult> {
       const avg = means.reduce((s, x) => s + x.m * x.n, 0) / total;
       partner = Math.sqrt(means.reduce((s, x) => s + x.n * (x.m - avg) ** 2, 0) / total);
     }
-    const edge = rated.has(it.device) && !applied.has(it.device) ? Math.abs(rateOf(it) - 1) * it.length / 2 : 0;
+    const edge = rated.has(it.device) ? Math.abs(rateOf(it) - 1) * it.length / 2 : 0;
     // Эхо: если точка по волне чаще упиралась в отражение, чем находила прямой звук, место может стоять где угодно
     // между ними — погрешность в половину задержки отражения. По одной паре не скажешь, у кого из двух эхо:
     // виноват клип, у которого эхо с двумя и больше устройствами, или партнёр всего один, или чистых точек
@@ -820,7 +1072,10 @@ export async function refineClips(input: RefineInput): Promise<RefineResult> {
     const echo = echoes.length > (fineOk.get(it.id) ?? 0) && blamed ? median(echoes) / 2 : 0;
     if (echo) log(`эхо ${nameOf(it.device)} / ${it.clip.name}: точек по волне с отражением ${echoes.length}, чистых ${fineOk.get(it.id) ?? 0}, отражение через ${(median(echoes) * 1000).toFixed(0)} мс`);
     accuracy[it.id] = Math.sqrt((Number.isFinite(stat) ? stat : 0) ** 2 + partner ** 2 + edge ** 2 + echo ** 2);
-    if (accuracy[it.id] > FRAME_LIMIT) log(`точность ${nameOf(it.device)} / ${it.clip.name}: ±${(accuracy[it.id] * 1000).toFixed(0)} мс — случайная ${(stat * 1000).toFixed(0)} (разброс ×${scale.toFixed(1)}), партнёры ${(partner * 1000).toFixed(0)}, ход ${(edge * 1000).toFixed(0)}, эхо ${(echo * 1000).toFixed(0)}`);
+    accuracy[it.id] = Math.max(accuracy[it.id], Math.abs(unresolved.get(it) ?? 0), ambiguous.get(it) ?? 0);
+    if (accuracy[it.id] >= frame || ambiguous.has(it) || unresolved.has(it)) rough.add(it.id);
+    if (ambiguous.has(it) || unresolved.has(it)) log(`расхождение с тайм-кодом ${it.clip.name}: ${Math.round(accuracy[it.id] * 1000)} мс${ambiguous.has(it) ? ' (нет независимой опоры пары)' : ''}`);
+    else if (accuracy[it.id] >= frame) log(`точность ${nameOf(it.device)} / ${it.clip.name}: ±${(accuracy[it.id] * 1000).toFixed(0)} мс — случайная ${(stat * 1000).toFixed(0)} (разброс ×${scale.toFixed(1)}), партнёры ${(partner * 1000).toFixed(0)}, ход ${(edge * 1000).toFixed(0)}, эхо ${(echo * 1000).toFixed(0)}`);
   }
   const deviceAccuracy = new Map<string, number>();
   for (const [device, list] of devices) {
@@ -847,7 +1102,7 @@ export async function refineClips(input: RefineInput): Promise<RefineResult> {
   const nudges = new Map<string, { kind: LinkKind; a: Item; b: Item; dev: number }[]>();
   for (const r of links) {
     const { kind, a, b } = r.link!;
-    if (!holdable(r) || r.sigma === HOLD || !measured.has(a.id) || !measured.has(b.id)) continue;
+    if (!holdable(r) || r.sigma === HOLD || (!inferredBreaks.has(r) && (!measured.has(a.id) || !measured.has(b.id)))) continue;
     const dev = linkDev(r);
     if (Math.abs(dev) <= BREAK) continue;
     const key = `${a.device}|${kind}`;
@@ -876,7 +1131,7 @@ export async function refineClips(input: RefineInput): Promise<RefineResult> {
       cameraId: a.device,
       clipId: list[0].b.id,
       title,
-      details: `${where}. ${why} Клипы поставлены по звуку — он совпал с другими записями.`,
+      details: `${where}. ${why} ${kind === 'tc' ? 'Проверьте стыки. Если у промежуточных клипов нет общего звука, граница оценена по самой длинной паузе.' : 'Клипы поставлены по звуку — он совпал с другими записями.'}`,
       actions: [{ kind: 'show-clip', clipId: list[0].b.id }],
     }));
   }
@@ -902,7 +1157,7 @@ export async function refineClips(input: RefineInput): Promise<RefineResult> {
 
   // Камеры и рекордеры, чья точность по звуку хуже кадра.
   for (const [device, acc] of deviceAccuracy) {
-    if (acc <= FRAME_LIMIT) continue;
+    if (acc < frame) continue;
     issues.push(issue({
       severity: 'warning',
       cameraId: device,
@@ -921,14 +1176,24 @@ export async function refineClips(input: RefineInput): Promise<RefineResult> {
     const { ppm, edge } = first.reliable ? fin : { ppm: 0, edge: 0 };
     const sigmaPpm = first.sigmaPpm;
     const apply = first.reliable && edge > DRIFT_EFFECT;
-    drift.push({ cameraId: device, ppm, sigmaPpm, points: count, longestSec: longest, edgeErrorSec: edge, apply });
-    log(`ход часов ${nameOf(device)}: ${first.ppm.toFixed(1)} ± ${first.sigmaPpm.toFixed(1)} ppm, точек ${count}, охват ${span.toFixed(0)} с из ${longest.toFixed(0)}, расхождение по волне ${Number.isFinite(residualMs) ? residualMs.toFixed(1) + ' мс' : '—'}, к краям ±${(first.edge * 1000).toFixed(0)} мс — ${!first.reliable ? 'ненадёжно, решено с ходом ноль' : apply ? 'выравнивать' : 'в пределах кадра'}`);
+    const fitWindows: Record<string, [number, number][]> = Object.create(null);
+    if (apply) {
+      for (const r of rows) {
+        if (!r.pair || !r.at) continue;
+        for (const [i, it] of r.pair.entries()) {
+          if (it.device !== device) continue;
+          (fitWindows[it.id] ??= []).push([r.at[i], r.at[i] + (r.windowSec ?? FINE_LEN)]);
+        }
+      }
+    }
+    drift.push({ cameraId: device, ...(apply ? { fitWindows } : {}), ppm, sigmaPpm, points: count, longestSec: longest, edgeErrorSec: edge, apply });
+    log(`ход часов ${nameOf(device)}: ${first.ppm.toFixed(1)} ± ${first.sigmaPpm.toFixed(1)} ppm, точек ${count}, между первой и последней точкой устройства ${span.toFixed(0)} с, самый длинный файл ${longest.toFixed(0)} с, расхождение по волне ${Number.isFinite(residualMs) ? residualMs.toFixed(1) + ' мс' : '—'}, к краям ±${(first.edge * 1000).toFixed(0)} мс — ${!first.reliable ? 'ненадёжно, решено с ходом ноль' : apply ? 'выравнивать' : 'в пределах кадра'}`);
     if (apply) {
       issues.push(issue({
         severity: 'info',
         cameraId: device,
-        title: `«${nameOf(device)}»: часы ${ppm > 0 ? 'отстают' : 'спешат'} на ${Math.abs(ppm).toFixed(0)} ppm — звук будет выровнен`,
-        details: `Ход часов измерен по звуку в ${pluralRu(count, 'точке', 'точках', 'точках')}, погрешность ±${Math.max(1, sigmaPpm).toFixed(0)} ppm. За ${formatDurationHuman(longest)} записи это ${formatDurationHuman(2 * edge)}. При экспорте программа создаст выровненную копию звука — оригинал не меняется. Без неё запись стоит по середине: к краям расхождение до ±${formatDurationHuman(edge)}.`,
+        title: `«${nameOf(device)}»: часы ${ppm > 0 ? 'отстают' : 'спешат'} на ${Math.abs(ppm).toFixed(0)} ppm — обнаружено расхождение скорости`,
+        details: `Ход часов измерен по звуку в ${pluralRu(count, 'точке', 'точках', 'точках')}, погрешность ±${Math.max(1, sigmaPpm).toFixed(0)} ppm. За ${formatDurationHuman(longest)} записи это ${formatDurationHuman(2 * edge)}. При включённой коррекции программа проверяет каждую запись по звуку. Оригинал сохраняется. Без коррекции середина записи остаётся на месте, по краям возможно расхождение до ±${formatDurationHuman(edge)}.`,
         actions: [],
       }));
     } else if (!first.reliable && first.edge > DRIFT_EFFECT) {
@@ -941,5 +1206,18 @@ export async function refineClips(input: RefineInput): Promise<RefineResult> {
       }));
     }
   }
-  return { corrections: out, drift, issues, measured, confirmed, points, accuracy, deviceAccuracy };
+  // Повторно используем точные совпадения до прореживания ромбов на экране.
+  // Они могут запретить поправку, но не подтверждают её вместо независимых окон.
+  const candidates = new Set(drift.filter(d => d.apply).map(d => d.cameraId));
+  const mutual: ClockPoint[] = [];
+  if (candidates.size) for (const r of used) {
+    if (r.kind !== 'fine' || r.windowSec || !r.at || !r.pair || (r.score ?? 0) < CLOCK_CONFIDENCE) continue;
+    const [a, b] = r.pair;
+    // У видео темп неизменен. Его звук тоже защищаем, даже если проверка WAV
+    // выбрала в качестве опоры другую камеру.
+    if (a.device === b.device) continue;
+    if (!candidates.has(a.device) && !candidates.has(b.device)) continue;
+    mutual.push({ a: a.id, b: b.id, x: r.at[0] + FINE_LEN / 2, y: r.at[1] + FINE_LEN / 2 });
+  }
+  return { corrections: out, drift, clockLinks: clockLinks(mutual, FINE_LEN), issues, measured, confirmed, points, accuracy, rough, deviceAccuracy };
 }

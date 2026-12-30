@@ -4,13 +4,13 @@ labels: ["ошибка"]
 body:
   - type: markdown
     attributes:
-      value: Спасибо, что сообщаете! Чем подробнее, тем быстрее получится разобраться.
+      value: Спасибо, что сообщаете! Задача будет публичной. Не прикладывайте расширенный отчёт со звуком съёмки.
   - type: input
     id: version
     attributes:
       label: Версия TimesynCam
-      description: Видна во вкладке «Настройка камер», в самом низу.
-      placeholder: "0.1.0"
+      description: Указана внизу окна программы.
+      placeholder: "0.5.7"
     validations:
       required: true
   - type: textarea

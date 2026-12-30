@@ -149,6 +149,9 @@ test('Рекордер: часовая запись с уходом часов �
   // Ход часов измерен по звуку: 40 миллионных, запись выравнивается при экспорте.
   const drift = result.drift?.find((d) => d.cameraId === 'Рекордер');
   assert.ok(drift && Math.abs(drift.ppm - 40) < 2 && drift.apply, JSON.stringify(drift));
+  // До проверки WAV на краях оригинала ожидается около 68 мс ухода.
+  assert.ok(result.accuracy![rec.id] >= 0.064, String(result.accuracy![rec.id]));
+  assert.ok(drift.fitWindows?.[rec.id]?.length);
   assert.ok(result.issues.some((i) => /часы отстают на 40 ppm/.test(i.title)), result.issues.map((i) => i.title).join('; '));
 });
 
@@ -733,6 +736,7 @@ test('Мост через антракт: группа второй полови
   const final = runSync(sc.cams, r.corrections);
   const at = (id: string) => final.placements.find((p) => p.clipId === id)!.start;
   for (const c of sc.all) {
+    assert.notEqual(r.unsure?.[c.id], 'apart', c.name);
     const e = at(c.id) - at(sc.b1.id) - (sc.truth.get(c.id)! - sc.truth.get(sc.b1.id)!);
     assert.ok(Math.abs(e) < 0.005, `${c.name}: ${(e * 1000).toFixed(0)} мс; ${(r.log ?? []).filter((l) => /мост/.test(l)).join(' | ')}`);
   }

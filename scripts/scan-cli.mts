@@ -101,7 +101,7 @@ if (withAudio) {
     for (const a of c.anchors) console.log(`    точка ${a.role}: поправка ${a.correction.toFixed(5)} с, совпадение ${a.score.toFixed(2)}, отрыв ×${a.ratio.toFixed(2)}, точно=${a.fine ? a.fineConfidence.toFixed(1) : 'нет'}`);
   }
   for (const i of audio.issues) console.log(`  [${i.severity}] ${i.title}`);
-  r = runSync(cameras, audio.corrections, new Set([...heardCameras(audio), ...control.fixed]));
+  r = runSync(cameras, audio.corrections, new Set([...heardCameras(audio), ...control.fixed]), audio.channelPairs);
   report(r, 'После сверки');
 }
 

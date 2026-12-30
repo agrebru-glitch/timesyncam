@@ -2,7 +2,7 @@
 // Оригинальные файлы не меняются: в XML только ссылки на них и позиции на таймлинии.
 import { trackOrder } from './trackOrder.ts';
 import type { Camera, ClipMeta, Placement, Rate, SyncResult } from './types.ts';
-import { isNtscRate, nominalRate, parseTc, rateValue, tcToFrameCount, secondsToTcText } from './timecode.ts';
+import { bwfOrigin, isNtscRate, ndfTimecode, nominalRate, parseTc, rateValue, tcToFrameCount, secondsToTcText } from './timecode.ts';
 
 export interface ExportOptions {
   name: string;
@@ -16,8 +16,16 @@ export interface ExportOptions {
   // XML для DaVinci: звук — парами к видео (A1 — звук камеры на V1, дальше вверх по видео), рекордеры — ниже всех.
   // По умолчанию (Premiere) — сверху вниз от меньшего количества материала к большему, как на таймлинии программы.
   audioOrder?: 'video';
+  // Mixed frame rate format в проекте Resolve. Для Premiere не используется.
+  mixedFrameRateFormat?: 'resolve' | 'fcp7';
   // Дорожки по количеству материала (как на таймлинии программы); false — в порядке добавления.
   materialOrder?: boolean;
+  // Применённые предложения не должны менять округление остальных клипов.
+  appliedShifts?: ReadonlyMap<string, number>;
+  // После подготовки WAV позиции уже отсчитаны от выбранной сетки кадров.
+  origin?: number;
+  // Длительность дополненных тишиной WAV не должна менять порядок рекордеров.
+  preordered?: boolean;
 }
 
 export interface TimelinePreset {
@@ -70,9 +78,12 @@ export function defaultResolution(cameras: Camera[]): { width: number; height: n
 // были как можно ближе друг к другу (наименьший разброс, вес — длина клипа). У камеры с непрерывным тайм-кодом доля
 // кадра у всех клипов одна. exact — клип ставится точно (звук в FCPXML: доля кадра срезается с его начала): его
 // ошибка — ноль, и видео камер сетка подтягивает к нему. Первый клип съёмки — на нулевом кадре.
-export function timelineOrigin(items: { start: number; weight: number; exact: boolean }[], fps: number): number {
+export function timelineOrigin(items: { start: number; weight: number; exact: boolean; shift?: number }[], fps: number): number {
   if (!items.length) return 0;
-  const first = Math.min(...items.map((i) => i.start));
+  // Фазу выбираем по исходным позициям. Нулевой кадр ниже определяем
+  // по фактическим, чтобы не обрезать клип при сдвиге к началу.
+  const grid = items.map(i => ({ ...i, start: i.start - (i.shift ?? 0) }));
+  const first = Math.min(...grid.map(i => i.start));
   let best = 0;
   let bestCost = Infinity;
   for (let k = 0; k < 64; k++) {
@@ -80,7 +91,7 @@ export function timelineOrigin(items: { start: number; weight: number; exact: bo
     let sw = 0;
     let s1 = 0;
     let s2 = 0;
-    for (const it of items) {
+    for (const it of grid) {
       const x = (it.start - first) * fps + d;
       const e = it.exact ? 0 : x - Math.round(x);
       const w = Math.max(1e-3, it.weight);
@@ -121,7 +132,7 @@ function clipRate(c: ClipMeta, fallback: Rate): Rate {
   return c.rate ?? fallback;
 }
 
-function fileTimecode(c: ClipMeta, r: Rate): { text: string; frame: number; drop: boolean } {
+function fileTimecode(c: ClipMeta, r: Rate, forResolve: boolean): { text: string; frame: number; drop: boolean } {
   const fps = rateValue(r);
   const nominal = nominalRate(fps);
   if (c.tc && c.tc.source !== 'bwf') {
@@ -129,11 +140,53 @@ function fileTimecode(c: ClipMeta, r: Rate): { text: string; frame: number; drop
     if (parts && parts.f < nominal) return { text: c.tc.text, frame: tcToFrameCount(parts, nominal), drop: parts.drop };
   }
   if (c.tc?.source === 'bwf') {
+    // В NDF номинальная частота нужна только для записи номера кадра как ЧЧ:ММ:СС:КК.
+    if (forResolve) {
+      const { frame } = bwfOrigin(c.tc.seconds, c.audioSampleRate ?? 48000, r);
+      return { text: ndfTimecode(frame, nominal), frame, drop: false };
+    }
     const text = secondsToTcText(c.tc.seconds, fps);
     const parts = parseTc(text)!;
     return { text, frame: tcToFrameCount(parts, nominal), drop: false };
   }
   return { text: '00:00:00:00', frame: 0, drop: false };
+}
+
+// В режиме Resolve импортёр xmeml применяет признак NTSC таймлинии к
+// тайм-коду файла с базой 24/30/60. Частоты файла и воспроизведения оставляем.
+function resolveTimecode(c: ClipMeta, seq: Rate) {
+  if (!c.hasVideo || !c.rate || !c.tc || c.tc.source === 'bwf') return null;
+  const fps = nominalRate(rateValue(c.rate));
+  const target = nominalRate(rateValue(seq));
+  if (![24, 30, 60].includes(fps)) return null;
+  const toNtsc = c.rate.num === fps * c.rate.den && [24, 30, 60].includes(target)
+    && seq.num * 1001 === seq.den * target * 1000;
+  const fromNtsc = c.rate.num * 1001 === c.rate.den * fps * 1000 && [24, 25, 30, 50, 60].includes(target)
+    && seq.num === target * seq.den;
+  if (!toNtsc && !fromNtsc) return null;
+  const parts = parseTc(c.tc.text);
+  if (!parts || parts.f >= fps || ((parts.drop || c.tc.drop) && (!fromNtsc || fps === 24))) return null;
+  const count = tcToFrameCount(parts, fps);
+  if (!count) return null;
+
+  // Метка раньше первого кадра может сделать клип недоступным при рендере.
+  // Переводим абсолютное время в первую допустимую метку без дробных кадров.
+  const numerator = count * (toNtsc ? 1000 : 1001);
+  const denominator = toNtsc ? 1001 : 1000;
+  const frame = Math.ceil(numerator / denominator);
+  const remainder = frame * denominator - numerator;
+  // Проверено по рендерам Resolve 21.2. На целой сетке аудиоканал может
+  // начать следующий кадр раньше видео. Учитываем всю дробную часть.
+  // mixedratesoffset измеряется в исходных кадрах и общий для всех каналов.
+  const fraction = remainder * target / (denominator * fps);
+  const trim = toNtsc ? Math.round(fraction) : Math.ceil(fraction);
+  const offset = -Math.ceil(trim * fps / target);
+  const rate = toNtsc ? { num: fps * 1000, den: 1001 } : { num: fps, den: 1 };
+  return { frame, text: ndfTimecode(frame, fps), drop: false, rate, offset };
+}
+
+export function needsResolveTimecode(c: ClipMeta, seq: Rate): boolean {
+  return resolveTimecode(c, seq) !== null;
 }
 
 interface TrackItem {
@@ -150,7 +203,7 @@ export function buildFcp7Xml(cameras: Camera[], result: SyncResult, opts: Export
 
   // Таймлиния начинается с 00:00:00:00 — с первого клипа съёмки, остальные стоят от него на своих местах.
   // С тайм-кодом времени суток клипы оказывались за много часов от начала, и DaVinci зависал на импорте.
-  const seqStartEpoch = timelineOrigin(result.placements.map((p) => ({ start: p.start, weight: p.end - p.start, exact: false })), seqFps);
+  const seqStartEpoch = opts.origin ?? timelineOrigin(result.placements.map((p) => ({ start: p.start, shift: opts.appliedShifts?.get(p.clipId), weight: p.end - p.start, exact: false })), seqFps);
   const toFrame = (epoch: number) => Math.round((epoch - seqStartEpoch) * seqFps);
 
   const videoTracks: { cameraName: string; items: TrackItem[] }[] = [];
@@ -164,7 +217,7 @@ export function buildFcp7Xml(cameras: Camera[], result: SyncResult, opts: Export
   // выше — те, где его меньше; без неё — от центра слоями: первая камера V1, вторая V2. Звук всегда совпадает с видео
   // (A1 — звук V1, дальше вверх по видео), а источники только со звуком (рекордеры) — ниже всех.
   const byMaterial = opts.materialOrder ?? true;
-  const ordered = trackOrder(cameras, byMaterial);
+  const ordered = opts.preordered ? cameras : trackOrder(cameras, byMaterial);
   const withVideo = ordered.filter((cam) => result.placements.some((p) => p.cameraId === cam.id && clipsById.get(p.clipId)!.hasVideo));
   const audioOnly = ordered.filter((cam) => !withVideo.includes(cam));
   const videoOrder = byMaterial ? [...withVideo].reverse() : withVideo;
@@ -210,13 +263,17 @@ export function buildFcp7Xml(cameras: Camera[], result: SyncResult, opts: Export
     linksByClip.set(k, arr);
   }));
 
+  const mixedOffsets = new Map<string, number>();
   const fileXml = (clip: ClipMeta): string => {
     const existing = fileIds.get(clip.id);
     if (existing) return `<file id="${existing}"/>`;
     const id = `file-${++fileCounter}`;
     fileIds.set(clip.id, id);
     const r = clipRate(clip, opts.rate);
-    const tc = fileTimecode(clip, r);
+    const mixed = opts.audioOrder === 'video' && opts.mixedFrameRateFormat !== 'fcp7'
+      ? resolveTimecode(clip, opts.rate) : null;
+    if (mixed?.offset) mixedOffsets.set(clip.id, mixed.offset);
+    const tc = mixed ?? fileTimecode(clip, r, opts.audioOrder === 'video');
     const durFrames = clip.frames ?? Math.round(clip.durationSec * rateValue(r));
     const video = clip.hasVideo
       ? `<video><samplecharacteristics>${rateXml(r)}<width>${clip.width ?? opts.width}</width><height>${clip.height ?? opts.height}</height><pixelaspectratio>square</pixelaspectratio></samplecharacteristics></video>`
@@ -225,7 +282,7 @@ export function buildFcp7Xml(cameras: Camera[], result: SyncResult, opts: Export
       ? `<audio><samplecharacteristics><depth>16</depth><samplerate>${clip.audioSampleRate ?? 48000}</samplerate></samplecharacteristics><channelcount>${clip.audioChannels}</channelcount>${clip.audioChannels === 2 ? '<layout>stereo</layout>' : ''}</audio>`
       : '';
     return `<file id="${id}"><name>${esc(clip.name)}</name><pathurl>${esc(pathToUrl(clip.path))}</pathurl>${rateXml(r)}<duration>${durFrames}</duration>`
-      + `<timecode>${rateXml(r)}<string>${tc.text}</string><frame>${tc.frame}</frame><displayformat>${tc.drop ? 'DF' : 'NDF'}</displayformat></timecode>`
+      + `<timecode>${rateXml(mixed?.rate ?? r)}<string>${tc.text}</string><frame>${tc.frame}</frame><displayformat>${tc.drop ? 'DF' : 'NDF'}</displayformat></timecode>`
       + `<media>${video}${audio}</media></file>`;
   };
 
@@ -272,8 +329,11 @@ export function buildFcp7Xml(cameras: Camera[], result: SyncResult, opts: Export
     const source = mediatype === 'audio' ? `<sourcetrack><mediatype>audio</mediatype><trackindex>${channel}</trackindex></sourcetrack>` : '';
     const channelType = stereo && it.clip.audioChannels === 2 ? ' premiereChannelType="stereo"' : '';
     const master = masterIds.get(it.clip.id);
+    const file = fileXml(it.clip);
+    const offset = mixedOffsets.get(it.clip.id);
+    const mixed = offset ? `<mixedratesoffset>${offset}</mixedratesoffset>` : '';
     return `<clipitem id="${it.id}"${channelType}>${master ? `<masterclipid>${master}</masterclipid>` : ''}<name>${esc(it.clip.name)}</name><enabled>TRUE</enabled><duration>${dur}</duration>${rateXml(opts.rate)}`
-      + `<start>${start}</start><end>${start + dur}</end><in>0</in><out>${dur}</out>${fileXml(it.clip)}${source}${links}</clipitem>`;
+      + `<start>${start}</start><end>${start + dur}</end><in>0</in><out>${dur}</out>${file}${source}${links}${mixed}</clipitem>`;
   };
 
   // Клипы дорожки не должны накладываться: из-за округления до кадра или хода часов (файлы с часами, спешащими

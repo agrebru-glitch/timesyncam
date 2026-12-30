@@ -46,9 +46,10 @@ jobs:
     runs-on: windows-latest
     env:
       GH_TOKEN: ${{ github.token }}
-      FFMPEG_TAG: autobuild-2026-11-27-12-42
-      FFMPEG_ASSET: ffmpeg-n9.0.2-982-g836df4e858-win64-lgpl-shared-9.0.zip
-      FFMPEG_SHA256: ab4b0718084667b20f8f83b6c32e3f5d5c1b14274fffdb3b24da0eb62a7b1460
+      # Девять файлов LGPL из проверенного выпуска. Временные архивы поставщика удаляются.
+      FFMPEG_TAG: v0.5.6
+      FFMPEG_ASSET: TimesynCam-0.5.6-win-x64.zip
+      FFMPEG_SHA256: fce9e4ba1d541dc6e865f67a193f5fd7bb9d39ba6e3fa74d988ff1407f380ca5
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-node@v5
@@ -61,17 +62,24 @@ jobs:
       - name: FFmpeg (LGPL, BtbN)
         shell: pwsh
         run: |
-          gh release download $env:FFMPEG_TAG -R FFmpeg-Builds/FFmpeg-Builds -p $env:FFMPEG_ASSET -D ffmpeg-dl
+          gh release download $env:FFMPEG_TAG -R agrebru-glitch/timesyncam -p $env:FFMPEG_ASSET -D ffmpeg-dl
           if ($LASTEXITCODE -ne 0) { throw 'Не удалось скачать закреплённый архив FFmpeg' }
           $archive = Join-Path ffmpeg-dl $env:FFMPEG_ASSET
           $actual = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash
           if ($actual -ne $env:FFMPEG_SHA256) { throw "SHA-256 архива FFmpeg не совпадает. Получен $actual" }
-          Expand-Archive -LiteralPath $archive -DestinationPath ffmpeg-dl/x
-          $src = Get-ChildItem ffmpeg-dl/x -Directory | Select-Object -First 1
-          New-Item -ItemType Directory -Force bin, build/licenses | Out-Null
-          Get-ChildItem "$($src.FullName)/bin" | Where-Object Name -ne 'ffplay.exe' | Copy-Item -Destination bin
-          Copy-Item "$($src.FullName)/LICENSE.txt" build/licenses/FFmpeg-LGPL-3.0.txt
+          $zip = [IO.Compression.ZipFile]::OpenRead((Resolve-Path $archive).Path)
+          try {
+            New-Item -ItemType Directory -Force bin | Out-Null
+            foreach ($name in 'ffmpeg.exe','ffprobe.exe','avcodec-63.dll','avdevice-63.dll','avfilter-12.dll','avformat-63.dll','avutil-61.dll','swresample-7.dll','swscale-10.dll') {
+              $entry = $zip.GetEntry("resources/bin/$name")
+              if (!$entry) { throw "В архиве отсутствует $name" }
+              [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, (Join-Path $PWD "bin/$name"))
+            }
+          } finally {
+            $zip.Dispose()
+          }
           $v = & bin/ffprobe.exe -version
+          if ($LASTEXITCODE -ne 0 -or !$v) { throw 'Не удалось запустить FFprobe' }
           if ($v -match '--enable-gpl|--enable-nonfree') { throw 'Сборка FFmpeg не LGPL' }
           $v | Select-Object -First 1
 
@@ -234,6 +242,14 @@ jobs:
               gh release create "$TAG" $draft $where --title "TimesynCam ${TAG#v}" --notes-file "$notes"
             else
               gh release create "$TAG" $draft $where --title "TimesynCam ${TAG#v}" --notes "Сборки для Windows и macOS. Что нового — в CHANGELOG.md."
+            fi
+          elif [ "$GITHUB_EVENT_NAME" = push ]; then
+            # При публикации готовых сборок через Releases тег появляется вместе с файлами.
+            # При сбое API прекращаем работу, чтобы не заменить опубликованные сборки.
+            assets=$(gh release view "$TAG" --json assets --jq '.assets[].name')
+            if grep -Eq '[.](exe|zip|dmg)$' <<< "$assets"; then
+              echo "Релиз уже содержит сборки, оставляем их без изменений."
+              exit 0
             fi
           elif [ -f "$notes" ]; then
             gh release edit "$TAG" --notes-file "$notes"

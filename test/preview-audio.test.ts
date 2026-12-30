@@ -128,6 +128,49 @@ test('Звук предпросмотра: Mute и Solo на ходу — вык
   p.stop();
 });
 
+test('Ожидание диска не разносит старт шести дорожек и не дочитывает очередь после остановки', async () => {
+  const p = new PreviewAudio();
+  const old = window.api.previewAudio;
+  const cams = Array.from({ length: 6 }, (_, i) => {
+    const id = 'disk-' + i;
+    return camera(id, [clip({ id, path: id, durationSec: 24, recordedSec: 24, audioChannels: 1 })]);
+  });
+  const placements: Placement[] = cams.map(c => ({
+    clipId: c.clips[0].id, cameraId: c.id, start: 0, end: 24, method: 'clock', lane: 0,
+  }));
+  let release!: () => void;
+  const blocked = new Promise<void>(resolve => { release = resolve; });
+  const calls: number[] = [];
+  started.length = 0;
+  now = 0;
+  window.api.previewAudio = async (...args) => {
+    calls.push(args[1]);
+    await blocked;
+    return old(...args);
+  };
+  try {
+    const first = p.start(0, cams, placements, () => true);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(calls, [0, 0]);
+    assert.equal(started.length, 0);
+    p.stop();
+    release();
+    await first;
+    assert.deepEqual(calls, [0, 0]);
+    await p.start(8, cams, placements, () => true);
+    assert.deepEqual(calls.slice(2), [8, 8, 8, 8, 8, 8]);
+    assert.equal(new Set(started.map(s => s.clipPath)).size, 6);
+    assert.equal(new Set(started.map(s => s.when)).size, 1);
+    p.stop();
+    await p.start(8, cams, placements, () => true);
+    assert.equal(calls.length, 8);
+  } finally {
+    release();
+    p.stop();
+    window.api.previewAudio = old;
+  }
+});
+
 test('Звук предпросмотра: тихая дорожка поднимается к уровню громких мест, громкая — не задирается, хлопок уровень не меняет', () => {
   const tone = (amp: number, sec: number) => Float32Array.from({ length: Math.round(48000 * sec) }, (_, i) => amp * Math.sin(i / 7));
   // Рекордер на 16 дБ тише камеры: после выравнивания громкие места обеих звучат одинаково.

@@ -9,6 +9,37 @@ import { alignByAudio } from '../src/core/align.ts';
 import { writeZip } from '../src/main/zip.ts';
 import { camera, clip } from './fixtures.ts';
 
+test('Корреляция совпадает с прямым расчётом на всех допустимых сдвигах, включая оба края', () => {
+  // При длине преобразования ровно n + m − minOverlap ещё одно сокращение
+  // перенесло бы энергию с противоположного края. Направления проверяем отдельно.
+  for (const [n, m, overlap] of [[8, 8, 8], [11, 9, 4], [9, 11, 4], [6, 11, 1], [6, 11, 6], [33, 37, 5], [37, 33, 7]]) {
+    const make = (frames: number, shift: number) => ({
+      frames, bands: 3,
+      data: Float32Array.from({ length: frames * 3 }, (_, i) => ((i * 13 + shift) % 17 - 8) * (i === 0 || i === frames * 3 - 1 ? 10 : 1)),
+    });
+    const x = make(n, 2);
+    const y = make(m, 11);
+    const table = xcorrFeatures(x, y, overlap)!;
+    assert.equal(n + table.lo, overlap);
+    assert.equal(table.scores.length, n + m - 2 * overlap + 1);
+    for (let k = overlap - n; k <= m - overlap; k++) {
+      let dot = 0, xx = 0, yy = 0;
+      for (let i = 0; i < n; i++) {
+        if (i + k < 0 || i + k >= m) continue;
+        for (let b = 0; b < x.bands; b++) {
+          const a = x.data[i * x.bands + b];
+          const v = y.data[(i + k) * y.bands + b];
+          dot += a * v;
+          xx += a * a;
+          yy += v * v;
+        }
+      }
+      const expected = dot / Math.sqrt(xx * yy);
+      assert.ok(Math.abs(table.scores[k - table.lo] - expected) < 1e-10, `n=${n}, m=${m}, k=${k}`);
+    }
+  }
+});
+
 test('nextPow2 не зацикливается при n > 2^30', () => {
   assert.equal(nextPow2(2 ** 30), 2 ** 30);
   assert.equal(nextPow2(2 ** 30 + 1), 2 ** 31);
@@ -141,7 +172,7 @@ test('writeZip аккуратно отклоняет промис при нед�
   try {
     await assert.rejects(() => writeZip(join(dir, 'no-such-subdir', 'out.zip'), []));
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
@@ -156,6 +187,6 @@ test('Ошибка при сборке ZIP сохраняет прежний а�
     await writeZip(out, []);
     assert.equal((await readFile(out)).readUInt32LE(0), 0x06054b50);
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });

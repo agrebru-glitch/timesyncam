@@ -124,5 +124,12 @@ test('Два устройства: несвязанная группа не ус
   const final = runSync(cams, r.corrections);
   const at = (id: string) => final.placements.find((p) => p.clipId === id)!.start;
   const err = at(a1.id) - at(a2.id) - (truth.get(a1.id)! - truth.get(a2.id)!);
+  // Группы разделены паузой. У второй больше суммарная длительность, она основная.
+  assert.equal(r.unsure?.[a1.id], 'apart');
+  assert.equal(r.unsure?.[z1.id], 'apart');
+  assert.notEqual(r.unsure?.[a2.id], 'apart');
+  assert.notEqual(r.unsure?.[z2.id], 'apart');
+  assert.equal(r.issues.filter((i) => i.title.includes('не связана')).length, 1);
+  assert.ok(Math.abs(at(a1.id) - at(z1.id) - 10) < 0.005);
   assert.ok(Math.abs(err) < 2, `ожидалось размещение первой группы по часам камеры A, получено ${(err).toFixed(2)} с`);
 });

@@ -5,6 +5,7 @@ import type { AudioCameraResult } from '../../core/audioSync.ts';
 import { checkLimit, formatSigned } from '../../core/audioSync.ts';
 import { UNSURE_TEXT, aloneOf, unsureDetails, unsureOf } from '../../core/unsure.ts';
 import { trackOrder } from '../../core/trackOrder.ts';
+import { clearPreviewCache } from '../previewVideo.ts';
 import { clearWaveforms } from '../waveforms.ts';
 import { formatClockTime, formatDate, formatDurationHuman, formatShift, formatSize, pluralRu } from '../../core/format.ts';
 import { useApp } from '../App.tsx';
@@ -105,6 +106,8 @@ function audioText(au: AudioCameraResult | undefined, cam: Camera, running: bool
       return { title: 'Не с чем сверить', sub: 'Нет общего звука с другими камерами' };
     case 'no-match':
       return { title: 'Совпадения по звуку нет', sub: 'Проверьте стыковку по хлопку', tone: 'warn' };
+    case 'unreadable':
+      return { title: 'Не удалось прочитать звук', sub: 'Проверьте исходные файлы в разделе «Замечания»', tone: 'warn' };
     case 'silent':
       return { title: 'В звуке тишина', sub: 'Микрофон камеры был выключен или уровень стоял на нуле', tone: 'warn' };
     case 'no-audio':
@@ -115,7 +118,7 @@ function audioText(au: AudioCameraResult | undefined, cam: Camera, running: bool
 }
 
 function CameraCard({ cam, index }: { cam: Camera; index: number }) {
-  const { state, dispatch, synced, issues, fps, addFolders } = useApp();
+  const { state, dispatch, synced, issues, fps, addFolders, drift: view } = useApp();
   const [editing, setEditing] = useState(false);
   const [drop, setDrop] = useState(false);
   // Карточка коротко: имя, что за запись и как она встала. Подробности и ручные настройки — по «Подробнее».
@@ -161,10 +164,14 @@ function CameraCard({ cam, index }: { cam: Camera; index: number }) {
   const isActive = state.activeCameraId === cam.id;
   // Одна строка итога: экран синхронизации, иначе звук (с точностью), иначе откуда время. На сколько поправлена
   // камера — в «Подробнее»: для монтажа важно, что она встала и насколько точно.
-  const accText = au?.accuracySec != null ? accuracyText(au.accuracySec) : undefined;
+  const reviewed = synced ? (state.audio?.driftReview ?? []).filter(r => cam.clips.some(k => k.id === r.clipId)) : [];
+  const corrected = reviewed.filter(r => view.active.includes(r));
+  const residual = Math.max(0, ...corrected.map(r => r.residualMs ?? 0));
+  const accText = corrected.length
+    ? 'после коррекции до ' + Math.max(1, Math.ceil(residual)) + ' мс на проверенных участках'
+    : au?.accuracySec != null ? accuracyText(au.accuracySec) : undefined;
   const placedBySound = au && (au.status === 'applied' || au.status === 'confirmed');
   const brief = qt ?? (at ? { title: placedBySound && at.tone !== 'warn' ? 'Встала по звуку' : at.title, sub: accText, tone: at.tone } : synced ? { title: ts.title, sub: undefined, tone: undefined } : null);
-  // Ход часов выравнивается при экспорте: на таймлинии такие записи заштрихованы снизу.
   const drift = synced && info.audioOnly ? state.audio?.drift?.find((d) => d.cameraId === cam.id && d.apply) : undefined;
   // Клипы без сверки по звуку — на дорожке они обведены пунктиром.
   const unsure = synced ? unsureOf(cam, state.audio) : null;
@@ -245,7 +252,7 @@ function CameraCard({ cam, index }: { cam: Camera; index: number }) {
           )}
           {unsure && unsure.ids.length > 0 && (
             <div className="card-line" style={{ color: 'var(--warning)' }} title={unsureDetails(unsure)}>
-              Без сверки: {pluralRu(unsure.ids.length, 'клип', 'клипа', 'клипов')} из {info.count - info.excluded}
+              Проверить: {pluralRu(unsure.ids.length, 'клип', 'клипа', 'клипов')} из {info.count - info.excluded}
               <span className="muted"> · {unsure.byReason.length === 1 ? UNSURE_TEXT[unsure.byReason[0].reason] : 'на дорожке обведены пунктиром'}</span>
             </div>
           )}
@@ -257,8 +264,8 @@ function CameraCard({ cam, index }: { cam: Camera; index: number }) {
           {info.speedActive > 0 && <div className="card-line" style={{ color: 'var(--danger)' }}>S&Q: {pluralRu(info.speedActive, 'клип', 'клипа', 'клипов')} — помечены красным</div>}
           {drift && (
             <div className="card-line">
-              Часы {drift.ppm > 0 ? 'отстают' : 'спешат'} на {Math.abs(drift.ppm).toFixed(1).replace('.', ',')} ppm
-              <span className="muted"> · при экспорте программа подставит выровненные копии (на таймлинии — штриховка), оригиналы не меняются</span>
+              {corrected.length ? 'Исправлено ' + corrected.length + ' из ' + reviewed.length : 'Исходный звук'}
+              <span className="muted"> · часы {drift.ppm > 0 ? 'отстают' : 'спешат'} на {Math.abs(drift.ppm).toFixed(1).replace('.', ',')} ppm</span>
             </div>
           )}
           {info.excluded > 0 && (
@@ -294,8 +301,8 @@ function CameraCard({ cam, index }: { cam: Camera; index: number }) {
               <>
                 <dt>Просмотр</dt>
                 <dd>
-                  {info.proxies ? `Прокси для ${info.proxies} из ${info.count}` : info.playable ? 'Оригиналы' : 'Стоп-кадры'}
-                  {info.playable < info.count && <span className="sub">Без прокси клипы показываются стоп-кадрами</span>}
+                  {info.proxies ? `Прокси для ${info.proxies} из ${info.count}` : info.playable ? 'Оригиналы' : 'Фрагменты'}
+                  {info.playable < info.count && <span className="sub">Для части клипов видео готовится при просмотре</span>}
                 </dd>
               </>
             )}
@@ -312,13 +319,23 @@ function CameraCard({ cam, index }: { cam: Camera; index: number }) {
             )}
             {at && (
               <>
-                <dt>Звук</dt>
+                <dt>{corrected.length ? 'Оригинал' : 'Звук'}</dt>
                 <dd style={{ color: at.tone === 'warn' ? 'var(--warning)' : at.tone === 'ok' ? 'var(--success)' : undefined }}>
                   {at.title}
                   {at.sub && <span className="sub">{at.sub}</span>}
                 </dd>
               </>
             )}
+            {reviewed.map(r => (
+              <div key={r.clipId} style={{ display: 'contents' }}>
+                <dt>Дрейф</dt>
+                <dd>{cam.clips.find(k => k.id === r.clipId)?.name}
+                  <span className="sub">{view.active.includes(r)
+                    ? 'Исправлено · ' + pluralRu(r.checked, 'проверка', 'проверки', 'проверок')
+                    : r.reason ?? (view.available.includes(r) ? 'Коррекция отключена' : 'Позиция изменилась. Повторите сверку')}</span>
+                </dd>
+              </div>
+            ))}
           </dl>
 
           <div className="section-label">Тайм-код</div>
@@ -349,11 +366,12 @@ export function CameraPanel() {
   const { state, dispatch } = useApp();
   const [confirm, setConfirm] = useState(false);
   const hasClips = state.cameras.some((c) => c.clips.length > 0);
-  const busy = state.cameras.some((c) => c.scanning) || !!state.audioRun || !!state.qrRun || !!state.exportRun || !!state.reportRun;
+  const busy = state.cameras.some((c) => c.scanning) || !!state.audioRun || !!state.qrRun || !!state.reportRun;
   // Очистить — начать новый проект: все дорожки и клипы уходят из программы, файлы на диске остаются.
   const clear = async () => {
     setConfirm(false);
     clearWaveforms();
+    clearPreviewCache();
     await api.clearProject();
     dispatch({ type: 'clear-all' });
     dispatch({ type: 'toast', text: 'Проект очищен. Файлы на диске не тронуты — программа их только читала.' });

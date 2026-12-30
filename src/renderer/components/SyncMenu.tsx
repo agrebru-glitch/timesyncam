@@ -71,6 +71,13 @@ export function SyncMenu() {
           </button>
         );
       })}
+      <label className="drift-choice">
+        <input type="checkbox" checked={state.correctDrift} disabled={noFfmpeg}
+          onChange={e => dispatch({ type: 'correct-drift', enabled: e.target.checked })} />
+        <span>Исправлять дрейф рекордеров
+          <span className="sync-option-text">Если записи расходятся со временем, с вашего разрешения сохраним исправленные WAV в подпапке «TimesynCam Drift» рядом с исходниками. Оригиналы сохранятся.</span>
+        </span>
+      </label>
     </div>
   );
 }

@@ -190,24 +190,46 @@ export function twinRank(name: string): number {
   return n ? Number(n[0]) : /^(l|tr?l)$/i.test(tail) ? 1 : /^(r|tr?r)$/i.test(tail) ? 2 : 50;
 }
 
+export function withChannelPairs(cameras: Camera[], pairs?: [string, string][]): Camera[] {
+  if (!pairs?.length) return cameras;
+  const peers = new Map<string, string>();
+  for (const [a, b] of pairs) {
+    peers.set(a, b);
+    peers.set(b, a);
+  }
+  return cameras.map(cam => ({
+    ...cam,
+    clips: cam.clips.map(c => peers.has(c.id) ? { ...c, channelPeerId: peers.get(c.id) } : c),
+  }));
+}
+
 export function isTrackTwin(a: ClipMeta, b: ClipMeta): boolean {
   if (a.hasVideo || b.hasVideo || !a.audioChannels || !b.audioChannels || a.id === b.id) return false;
   if (Math.abs(a.durationSec - b.durationSec) > 0.05) return false;
-  // Без тайм-кода и без своего времени в файле время берётся из даты файла — а она у дорожек одного дубля расходится
-  // на секунды и минуты (порядок записи и копирования). Тогда одна запись — по длине до сэмпла (2 мс) и имени.
+  // Рекордер режет длинную запись на части одинаковой длины. Даже если имена похожи, не связываем
+  // их жёстко, когда начало второго ближе к концу первого, чем к его началу.
   const fileDated = a.clock?.source === 'file' && b.clock?.source === 'file';
-  const sameStart = a.tc && b.tc
-    ? Math.abs(wrapSigned(a.tc.seconds - b.tc.seconds)) < 0.01
-    : fileDated
-      ? Math.abs(a.durationSec - b.durationSec) <= 0.002
-      : !!a.clock && !!b.clock && Math.abs(a.clock.epochSec - b.clock.epochSec) <= 1;
-  if (!sameStart) return false;
+  const delta = a.clock && b.clock ? Math.abs(a.clock.epochSec - b.clock.epochSec) : null;
+  const timed = a.tc && b.tc && (a.tc.seconds !== 0 || b.tc.seconds !== 0);
+  if (delta !== null && (!timed || !fileDated) && delta * 2 >= Math.min(a.durationSec, b.durationSec)) return false;
+  if (timed) {
+    if (Math.abs(wrapSigned(a.tc!.seconds - b.tc!.seconds)) >= 0.01) return false;
+  } else if (fileDated) {
+    // У настоящих каналов даты копирования могут расходиться на секунды и минуты.
+    if (Math.abs(a.durationSec - b.durationSec) > 0.002) return false;
+  } else if (delta === null || delta > 1) return false;
   const stem = (n: string) => n.replace(/\.[^.]+$/, '');
   const backup = (x: string, y: string) => BACKUP_TAIL.test(x) && x.slice(0, -3).toLowerCase() === y.toLowerCase();
   if (backup(stem(a.name), stem(b.name)) || backup(stem(b.name), stem(a.name))) return true;
   const ta = TRACK_TAIL.exec(stem(a.name));
   const tb = TRACK_TAIL.exec(stem(b.name));
   if (!ta || !tb || ta[0].toLowerCase() === tb[0].toLowerCase()) return false;
+  // «_1» и «-02» могут быть номерами частей даже при совпавшей дате копирования. Для таких
+  // имён требуем независимую метку начала в файлах. Явные Tr1, S3, L/R и резерв проверяем отдельно.
+  const confirmed = a.channelPeerId === b.id && b.channelPeerId === a.id;
+  if (!confirmed && !timed && (/^[_-]\d+$/.test(ta[0]) || /^[_-]\d+$/.test(tb[0]))) {
+    if (a.clock?.source !== 'container' || b.clock?.source !== 'container' || delta !== 0) return false;
+  }
   return stem(a.name).slice(0, -ta[0].length).toLowerCase() === stem(b.name).slice(0, -tb[0].length).toLowerCase();
 }
 
@@ -544,13 +566,15 @@ function syncCamera(
     sync.end = Math.max(...placements.map((p) => p.end));
   }
 
-  const fileTimed = clips.filter((c) => c.clock?.source === 'file').length;
+  const fileTimeClipIds = clips.filter((c) => c.clock?.source === 'file').map(c => c.id);
+  const fileTimed = fileTimeClipIds.length;
   if (fileTimed > 0) {
     issues.push(issue({
+      fileTime: { name: cam.name, clipIds: fileTimeClipIds },
       severity: 'warning',
       cameraId: cam.id,
       title: `«${cam.name}»: время ${pluralRu(fileTimed, 'клипа', 'клипов', 'клипов')} взято из даты файла`,
-      details: 'Камера не записала в файл время съёмки. Дата файла верна, только если карту копировали целиком, без пересохранения.',
+      details: 'В записи нет точного времени начала. Дата файла могла измениться при копировании. Проверьте положение по общему звуку или контрольному кадру.',
       actions: [],
     }));
   }
@@ -732,7 +756,7 @@ function stretchedText(names: string, count: number, kept: string | null): { tit
   const one = count === 1;
   return {
     title: `${names} — ${one ? 'копия записи, растянутая' : 'копии записей, растянутые'} при выравнивании хода часов`,
-    details: `Такие копии делает выравнивание хода часов — PluralEyes, сама программа при экспорте и другие: та же запись, только растянутая во времени. В синхронизацию берётся оригинал${kept ? ` с дорожки «${kept}»` : ''}: ход часов программа измеряет по звуку сама и при экспорте выравнивает заново. ${one ? 'Файл' : 'Файлы'} на диске ${one ? 'остался' : 'остались'}.`,
+    details: `Такие копии делает выравнивание хода часов — PluralEyes, TimesynCam и другие программы: та же запись, только растянутая во времени. В синхронизацию берётся оригинал${kept ? ` с дорожки «${kept}»` : ''}: ход часов программа проверяет по исходному звуку. ${one ? 'Файл' : 'Файлы'} на диске ${one ? 'остался' : 'остались'}.`,
   };
 }
 
@@ -822,7 +846,8 @@ export function pickDisplayTz(cameras: Camera[]): number {
 
 // corrections — поправки по звуку для отдельных клипов (секунды), см. audioSync.ts.
 // heardCameras — камеры, которые уже сверены по звуку: подсказка сверить их по хлопку им не нужна.
-export function runSync(cameras: Camera[], corrections: Record<string, number> = {}, heardCameras: Set<string> = new Set()): SyncResult {
+export function runSync(cameras: Camera[], corrections: Record<string, number> = {}, heardCameras: Set<string> = new Set(), channelPairs?: [string, string][]): SyncResult {
+  cameras = withChannelPairs(cameras, channelPairs);
   const tz = pickDisplayTz(cameras);
   const copies = findDuplicates(cameras);
   const strays = findStrays(cameras, copies);

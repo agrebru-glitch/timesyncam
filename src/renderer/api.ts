@@ -1,6 +1,5 @@
 import type { ClipMeta } from '../core/types.ts';
-import type { AudioJob, AudioSyncResult } from '../core/audioSync.ts';
-import type { DriftJob, DriftRendered } from '../core/driftExport.ts';
+import type { AudioJob, AudioSyncResult, SyncProgress } from '../core/audioSync.ts';
 import type { QrResult } from '../core/qrSync.ts';
 
 export interface ScanResult {
@@ -12,29 +11,30 @@ export interface ScanResult {
 }
 
 export interface Api {
+  medium?(path: string): import('../core/readQueue.ts').Medium | undefined;
   pickFolders(): Promise<string[] | null>;
   pickFiles(): Promise<string[] | null>;
   scanPaths(scanId: string, paths: string[]): Promise<ScanResult>;
   trackFolders(paths: string[]): Promise<{ folder: string; files: string[] }[]>;
   onScanProgress(cb: (p: { scanId: string; done: number; total: number }) => void): () => void;
   onAutoload(cb: (p: { folders: string[]; sync: boolean; tab?: string; at?: string; menu?: boolean; order?: boolean; view?: string; control?: string; mode?: string; qr?: boolean; preview?: string }) => void): void;
+  videoPart(request: import('../core/preview.ts').VideoRequest): Promise<import('../core/preview.ts').VideoPart | null>;
+  cancelVideo(id: string): void;
   grabFrame(path: string, seconds: number): Promise<string | null>;
   // Сверка по звуку в фоновом потоке. null — сверку остановили.
   syncAudio(job: AudioJob): Promise<AudioSyncResult | null>;
   cancelSync(): Promise<void>;
+  pauseSync(paused: boolean): Promise<void>;
   // Новый проект: освободить память от прочитанного звука и закрыть доступ к файлам старого проекта.
   clearProject(): Promise<void>;
-  onSyncProgress(cb: (p: { done: number; total: number }) => void): () => void;
+  onSyncProgress(cb: (p: SyncProgress) => void): () => void;
   waveform(path: string, audioStartSec: number): Promise<Uint8Array | null>;
   // Кусок звука клипа для предпросмотра: моно 48 кГц, время — от начала клипа.
   previewAudio(path: string, startSec: number, durSec: number, audioStartSec: number): Promise<Float32Array | null>;
   scanQr(path: string, localSec: number, fps: number, width: number, height: number, durationSec: number): Promise<{ result: QrResult | null; framesRead: number; framesWithCode: number } | null>;
-  saveExport(defaultName: string, content: string): Promise<string | null>;
-  // Экспорт с выровненным звуком: выбрать место, сделать копии рядом с ним, записать XML.
-  chooseExport(defaultName: string): Promise<string | null>;
-  writeExport(path: string, content: string): Promise<string | null>;
-  renderDrift(target: string, jobs: DriftJob[]): Promise<DriftRendered[] | null>;
-  onDriftProgress(cb: (p: { done: number; total: number }) => void): () => void;
+  saveExport(defaultName: string, job: import('../core/recorderExport.ts').TimelineExport, copies: string[]): Promise<import('../core/recorderExport.ts').SavedTimeline | null>;
+  cancelExport(): void;
+  onExportProgress(cb: (state: import('../core/recorderExport.ts').ExportProgress) => void): () => void;
   // Расширенный отчёт для разработчика: ZIP с отчётом, звуком клипов без видео, сведениями о файлах и системе.
   saveExtendedReport(defaultName: string, clips: { camera: string; path: string; audioChannels: number }[], report: string): Promise<string | null>;
   onReportProgress(cb: (p: { done: number; total: number }) => void): () => void;

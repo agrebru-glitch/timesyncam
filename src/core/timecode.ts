@@ -2,8 +2,29 @@ import type { Rate } from './types.ts';
 
 export const DAY = 86400;
 
+// Время одного кадра с учётом дробной частоты (например, 30000/1001).
+export function frameDuration(rate: Rate): number {
+  return rate.den / rate.num;
+}
+
 export function rateValue(r: Rate): number {
   return r.num / r.den;
+}
+
+export function sameRate(a: Rate, b: Rate): boolean {
+  return a.num * b.den === b.num * a.den;
+}
+
+// BWF TimeReference — число отсчётов от полуночи. Сравниваем остаток
+// с половиной кадра в целых числах, чтобы 44,1 кГц и 1001 не теряли точность.
+export function bwfOrigin(seconds: number, sampleRate: number, rate: Rate) {
+  const samples = Math.round(seconds * sampleRate);
+  const numerator = samples * rate.num;
+  const denominator = sampleRate * rate.den;
+  const twice = 2 * (numerator % denominator);
+  // При равенстве Resolve может срезать ещё один кадр, если округлить вверх.
+  const frame = Math.floor(numerator / denominator) + (twice > denominator ? 1 : 0);
+  return { frame, samples, halfFrame: twice === denominator };
 }
 
 export function parseRate(text: string | undefined | null): Rate | null {
@@ -77,8 +98,11 @@ export function tcToSeconds(p: TcParts, countRate: number, actualFps: number): n
 // Время суток в виде тайм-кода при заданной частоте (без drop frame).
 export function secondsToTcText(daySeconds: number, fps: number): string {
   const nominal = nominalRate(fps);
-  let totalFrames = Math.round(wrapDay(daySeconds) * nominal);
-  totalFrames = totalFrames % (DAY * nominal);
+  return ndfTimecode(Math.round(wrapDay(daySeconds) * nominal) % (DAY * nominal), nominal);
+}
+
+// Номер кадра уже посчитан. У конца суток в XML допустима метка 24:00:00:00.
+export function ndfTimecode(totalFrames: number, nominal: number): string {
   const f = totalFrames % nominal;
   const s = Math.floor(totalFrames / nominal);
   return `${pad2(Math.floor(s / 3600))}:${pad2(Math.floor(s / 60) % 60)}:${pad2(s % 60)}:${pad2(f)}`;

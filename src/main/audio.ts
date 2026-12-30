@@ -12,12 +12,22 @@ const waveInflight = new Map<string, Promise<Uint8Array | null>>();
 const wholeCache = new Map<string, { piece: AudioPiece; bytes: number }>();
 const wholeInflight = new Map<string, Promise<AudioPiece | null>>();
 const WHOLE_CACHE_BYTES = 192 * 1024 * 1024;
+const SAMPLE_CACHE_BYTES = 48 * 1024 * 1024;
+const sampleCache = new Map<string, Float32Array>();
+let sampleBytes = 0;
 let wholeBytes = 0;
-let wholeGeneration = 0;
+let cacheGeneration = 0;
 const CACHE_LIMIT = 400;
 const WAVE_CACHE_LIMIT = 500;
 const STREAM_IDLE_MS = 120_000;
 const WAVE_FLOOR_DB = -54;
+
+// Данные по тому же пути могут измениться между запусками синхронизации.
+async function audioKey(path: string, ...params: (number | string)[]): Promise<string | null> {
+  const file = await stat(path).catch(() => null);
+  if (!file?.isFile()) return null;
+  return JSON.stringify([path, file.size, file.mtimeMs, file.ctimeMs, ...params]);
+}
 
 function toFloat32(buf: Buffer): Float32Array {
   return new Float32Array(buf.buffer.slice(buf.byteOffset, buf.byteOffset + Math.floor(buf.length / 4) * 4));
@@ -62,7 +72,7 @@ async function decode(path: string, startSec: number, durSec: number | null, arg
   const from = Math.max(startSec, first) - (timing?.copy ? first : 0);
   const { input, output } = seekArgs(from, len);
   try {
-    const r = await runTool('ffmpeg', ['-v', 'error', ...input, '-i', path, ...output, '-vn', ...args, '-f', 'f32le', 'pipe:1'], 180000);
+    const r = await runTool('ffmpeg', ['-v', 'error', ...input, '-vn', '-i', path, ...output, '-vn', ...args, '-f', 'f32le', 'pipe:1'], 180000);
     if (r.code !== 0 || r.stdout.length < 4) return null;
     const data = toFloat32(r.stdout);
     return silence ? withSilence(data, silence) : data;
@@ -78,7 +88,9 @@ export async function audioFeatures(path: string, startSec: number, durSec: numb
   if (dur <= 0.5) return null;
   const first = timing?.start ?? 0;
   const copy = timing?.copy ? 1 : 0;
-  const key = `${path}|${first.toFixed(3)}|${copy}|${start.toFixed(2)}|${dur.toFixed(2)}`;
+  const generation = cacheGeneration;
+  const key = await audioKey(path, first, copy, start, dur);
+  if (!key || generation !== cacheGeneration) return null;
   const hit = featCache.get(key);
   if (hit) return hit;
   const existing = featInflight.get(key);
@@ -94,11 +106,12 @@ export async function audioFeatures(path: string, startSec: number, durSec: numb
     }
     const picked = pickChannel(ch, FEAT_SR, peakDb, SILENCE_DB);
     const piece: AudioPiece = { feat: picked.feat, peakDb: picked.peakDb, channel: picked.channel };
+    if (generation !== cacheGeneration) return piece;
     if (featCache.size >= CACHE_LIMIT) featCache.delete(featCache.keys().next().value!);
     featCache.set(key, piece);
     return piece;
   })().finally(() => {
-    featInflight.delete(key);
+    if (featInflight.get(key) === job) featInflight.delete(key);
   });
   featInflight.set(key, job);
   return job;
@@ -107,12 +120,13 @@ export async function audioFeatures(path: string, startSec: number, durSec: numb
 // Отпечаток всего файла — для сверки «все со всеми». Звук читается потоком, по кускам, и сразу
 // превращается в громкость по полосам для обоих каналов; берётся канал, где атаки звука чётче.
 // Недавние отпечатки ускоряют повторную сверку в пределах бюджета памяти.
-export async function audioWholeFeatures(path: string, durationSec: number, timing?: AudioTiming): Promise<AudioPiece | null> {
-  const generation = wholeGeneration;
-  const file = await stat(path).catch(() => null);
-  if (!file || generation !== wholeGeneration) return null;
+export type WatchPause = (change: (paused: boolean) => void) => () => void;
+export async function audioWholeFeatures(path: string, durationSec: number, timing?: AudioTiming,
+  progress?: (seconds: number) => void, watchPause?: WatchPause): Promise<AudioPiece | null> {
   const first = timing?.start ?? 0;
-  const key = JSON.stringify([path, file.size, file.mtimeMs, file.ctimeMs, durationSec, first]);
+  const generation = cacheGeneration;
+  const key = await audioKey(path, durationSec, first);
+  if (!key || generation !== cacheGeneration) return null;
   const hit = wholeCache.get(key);
   if (hit) {
     wholeCache.delete(key);
@@ -121,8 +135,8 @@ export async function audioWholeFeatures(path: string, durationSec: number, timi
   }
   const pending = wholeInflight.get(key);
   if (pending) return pending;
-  const job = readWhole(path, durationSec, first).then((piece) => {
-    if (!piece || generation !== wholeGeneration) return piece;
+  const job = readWhole(path, durationSec, first, progress, watchPause).then((piece) => {
+    if (!piece || generation !== cacheGeneration) return piece;
     const bytes = piece.feat.data.byteLength + (piece.alt?.feat.data.byteLength ?? 0);
     if (bytes <= WHOLE_CACHE_BYTES) {
       for (const [oldKey, old] of wholeCache) {
@@ -142,19 +156,23 @@ export async function audioWholeFeatures(path: string, durationSec: number, timi
 }
 
 // first — где в клипе первый сэмпл звука: до него — тишина, чтобы отпечаток шёл по времени клипа.
-function readWhole(path: string, durationSec: number, first: number): Promise<AudioPiece | null> {
+function readWhole(path: string, durationSec: number, first: number, progress?: (seconds: number) => void,
+  watchPause?: WatchPause): Promise<AudioPiece | null> {
   return new Promise((resolve) => {
     const expected = Math.ceil(durationSec * FEAT_RATE) + 16;
-    const ch = [new BandEnergy(FEAT_SR, expected), new BandEnergy(FEAT_SR, expected)];
+    const ch = [new BandEnergy(FEAT_SR, expected)];
     const silence = Math.round(first * FEAT_SR);
-    if (silence > 0) for (const c of ch) c.push(new Float32Array(silence));
+    if (silence > 0) ch[0].push(new Float32Array(silence));
     let rest: Buffer = Buffer.alloc(0);
     let same = true; // каналы одинаковые по всему файлу (моно, разложенное на два) — второй не берём
     const child = spawnTool('ffmpeg', ['-v', 'error', '-i', path, '-vn', '-ac', '2', '-ar', String(FEAT_SR), '-f', 'f32le', 'pipe:1']);
     let settled = false;
+    let paused = false;
+    let unwatch: (() => void) | undefined;
     const done = (res: AudioPiece | null) => {
       if (settled) return;
       settled = true;
+      unwatch?.();
       clearTimeout(timer);
       resolve(res);
     };
@@ -165,7 +183,7 @@ function readWhole(path: string, durationSec: number, first: number): Promise<Au
     let timer = setTimeout(kill, STREAM_IDLE_MS);
     const bump = () => {
       clearTimeout(timer);
-      timer = setTimeout(kill, STREAM_IDLE_MS);
+      if (!paused && !settled) timer = setTimeout(kill, STREAM_IDLE_MS);
     };
     child.stderr.on('data', () => bump());
     child.stdout.on('data', (d: Buffer) => {
@@ -173,17 +191,35 @@ function readWhole(path: string, durationSec: number, first: number): Promise<Au
       const buf = rest.length ? Buffer.concat([rest, d]) : d;
       const usable = Math.floor(buf.length / 8) * 8;
       rest = buf.subarray(usable);
-      const inter = new Float32Array(buf.buffer.slice(buf.byteOffset, buf.byteOffset + usable));
+      const inter = buf.byteOffset % 4 === 0
+        ? new Float32Array(buf.buffer, buf.byteOffset, usable / 4)
+        : new Float32Array(buf.buffer.slice(buf.byteOffset, buf.byteOffset + usable));
       const n = inter.length / 2;
       const l = new Float32Array(n);
-      const r = new Float32Array(n);
+      let r = ch.length === 2 ? new Float32Array(n) : null;
       for (let i = 0; i < n; i++) {
         l[i] = inter[2 * i];
-        r[i] = inter[2 * i + 1];
-        if (same && Math.abs(l[i] - r[i]) > 1e-6) same = false;
+        const right = inter[2 * i + 1];
+        // Даже малое различие важно, если каналы разойдутся позже.
+        // Порог для выбора запасного канала при этом остаётся прежним.
+        if (!r && l[i] !== right) {
+          ch.push(ch[0].fork());
+          r = l.slice();
+        }
+        if (r) r[i] = right;
+        if (same && Math.abs(l[i] - right) > 1e-6) same = false;
       }
       ch[0].push(l);
-      ch[1].push(r);
+      if (r) ch[1].push(r);
+      progress?.(ch[0].frames / FEAT_RATE);
+    });
+    // Канал до FFmpeg ограничен по объёму. При паузе не накапливаем
+    // оставшийся звук в памяти и не обрываем процесс по тайм-ауту.
+    unwatch = watchPause?.(value => {
+      paused = value;
+      if (value) child.stdout.pause();
+      else child.stdout.resume();
+      bump();
     });
     child.on('error', () => done(null));
     child.on('close', (code) => {
@@ -202,10 +238,51 @@ function readWhole(path: string, durationSec: number, first: number): Promise<Au
   });
 }
 
+// После совпадения в моносумме проверяем каналы раздельно (чередуются L, R).
+export async function spectralSamples(path: string, startSec: number, durSec: number, timing?: AudioTiming, stereo = false) {
+  const channels = stereo ? 2 : 1;
+  return decode(path, startSec, durSec, ['-ac', String(channels), '-ar', '8000'], 8000, channels, timing);
+}
+
 // Волна выбранного канала на 48 кГц — для точной сверки.
 export async function audioSamples(path: string, startSec: number, durSec: number, channel: number, timing?: AudioTiming): Promise<Float32Array | null> {
   if (startSec < 0 || durSec <= 0) return null;
   return decode(path, startSec, durSec, ['-af', `pan=mono|c0=c${channel === 1 ? 1 : 0}`, '-ar', String(FINE_SR)], FINE_SR, 1, timing);
+}
+
+export function sampleKey(path: string, startSec: number, durSec: number, channel: number, timing?: AudioTiming) {
+  const first = timing?.start ?? 0;
+  // Разные вычисления времени иногда дают ровно одну команду FFmpeg.
+  // При дополнении тишиной и у копий сохраняем точные исходные координаты.
+  const start = startSec >= 0 && startSec >= first && !timing?.copy
+    ? JSON.stringify(seekArgs(startSec, durSec)) : startSec;
+  return audioKey(path, start, durSec, channel, first, timing?.copy ? 1 : 0);
+}
+
+// Только для очереди синхронизации. Предпросмотр и контроль экспорта
+// по-прежнему читают напрямую.
+export async function syncSamples(path: string, startSec: number, durSec: number, channel: number, timing?: AudioTiming) {
+  const generation = cacheGeneration;
+  const key = await sampleKey(path, startSec, durSec, channel, timing);
+  if (!key || generation !== cacheGeneration) return null;
+  const hit = sampleCache.get(key);
+  if (hit) {
+    sampleCache.delete(key);
+    sampleCache.set(key, hit);
+    return hit.slice();
+  }
+  const samples = await audioSamples(path, startSec, durSec, channel, timing);
+  if (samples?.length && samples.byteLength <= SAMPLE_CACHE_BYTES &&
+      generation === cacheGeneration && !sampleCache.has(key)) {
+    for (const [k, old] of sampleCache) {
+      if (sampleBytes + samples.byteLength <= SAMPLE_CACHE_BYTES && sampleCache.size < CACHE_LIMIT) break;
+      sampleCache.delete(k);
+      sampleBytes -= old.byteLength;
+    }
+    sampleCache.set(key, samples.slice());
+    sampleBytes += samples.byteLength;
+  }
+  return samples;
 }
 
 // Звук для предпросмотра: моно 48 кГц, кусок клипа по его времени. Плеер ставит куски всех дорожек на общие
@@ -232,7 +309,7 @@ function streamWaveform(path: string, first: number, copy: boolean): Promise<Uin
     inBucket = silenceSamples % hop;
     const from = Math.max(0, first) - (copy ? first : 0);
     const { input, output } = seekArgs(from, null);
-    const child = spawnTool('ffmpeg', ['-v', 'error', ...input, '-i', path, ...output, '-vn', '-ac', '1', '-ar', String(AUDIO_SAMPLE_RATE), '-f', 'f32le', 'pipe:1']);
+    const child = spawnTool('ffmpeg', ['-v', 'error', ...input, '-vn', '-i', path, ...output, '-vn', '-ac', '1', '-ar', String(AUDIO_SAMPLE_RATE), '-f', 'f32le', 'pipe:1']);
     let rest: Buffer = Buffer.alloc(0);
     let anySample = false;
     let settled = false;
@@ -283,19 +360,21 @@ function streamWaveform(path: string, first: number, copy: boolean): Promise<Uin
 export async function audioWaveform(path: string, timing?: AudioTiming): Promise<Uint8Array | null> {
   const first = timing?.start ?? 0;
   const copy = timing?.copy ? 1 : 0;
-  const key = `${path}|${first.toFixed(3)}|${copy}`;
+  const generation = cacheGeneration;
+  const key = await audioKey(path, first, copy);
+  if (!key || generation !== cacheGeneration) return null;
   const hit = waves.get(key);
   if (hit) return hit;
   const existing = waveInflight.get(key);
   if (existing) return existing;
   const job = streamWaveform(path, first, copy === 1).then((peaks) => {
-    if (peaks) {
+    if (peaks && generation === cacheGeneration) {
       if (waves.size >= WAVE_CACHE_LIMIT) waves.delete(waves.keys().next().value!);
       waves.set(key, peaks);
     }
     return peaks;
   }).finally(() => {
-    waveInflight.delete(key);
+    if (waveInflight.get(key) === job) waveInflight.delete(key);
   });
   waveInflight.set(key, job);
   return job;
@@ -303,11 +382,13 @@ export async function audioWaveform(path: string, timing?: AudioTiming): Promise
 
 // Новый проект: прочитанный звук и волны старого больше не нужны.
 export function clearAudioCaches(): void {
+  sampleCache.clear();
+  sampleBytes = 0;
   featCache.clear();
   featInflight.clear();
   waves.clear();
   waveInflight.clear();
-  wholeGeneration += 1;
+  cacheGeneration += 1;
   wholeCache.clear();
   wholeInflight.clear();
   wholeBytes = 0;

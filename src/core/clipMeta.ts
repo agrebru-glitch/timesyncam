@@ -51,8 +51,6 @@ const VENDOR_NAMES: Record<Vendor, string> = {
   android: 'Android', recorder: 'Рекордер',
 };
 
-const PLAYABLE_PIX = new Set(['yuv420p', 'yuvj420p']);
-
 function tagsLower(tags: Record<string, string> | undefined): Record<string, string> {
   const out: Record<string, string> = {};
   for (const [k, v] of Object.entries(tags ?? {})) out[k.toLowerCase()] = v;
@@ -361,7 +359,9 @@ export function buildClipMeta(input: ClipInput): ClipMeta {
   const make = sony?.make ?? formatTags['com.apple.quicktime.make'] ?? formatTags['com.android.manufacturer'] ?? formatTags.make ?? (vendor ? VENDOR_NAMES[vendor] : undefined);
   const model = sony?.model ?? formatTags['com.apple.quicktime.model'] ?? formatTags['com.android.model'] ?? formatTags.model;
 
-  const playable = !!video && video.codec_name === 'h264' && PLAYABLE_PIX.has(video.pix_fmt ?? '');
+  // Это кандидат для встроенного плеера. Реальную поддержку проверяем при декодировании.
+  const playable = !!video && /^(h264|hevc|vp8|vp9|av1)$/.test(video.codec_name ?? '') &&
+    !/\.(m?ts|m2ts|mxf|avi|mpg)$/i.test(input.path);
 
   // Звук в файле может начинаться позже начала файла: так пишут часть телефонов (realme — на 0,22 с позже видео),
   // и монтажка ставит звук туда же внутри клипа. Сверка отсчитывает звук от начала файла.

@@ -106,10 +106,24 @@ export class BandEnergy {
   frames = 0;
   peak = 0;
 
+  private readonly sr: number;
+
   constructor(sr: number, expectedFrames = 1024) {
+    this.sr = sr;
     this.hop = Math.round(sr / FEAT_RATE);
     this.edges = bandBins(sr);
     this.out = new Float32Array(Math.max(1, expectedFrames) * BANDS);
+  }
+
+  // До первого различия каналов достаточно одного потока. Неполное окно
+  // и уже накопленные энергии нужны обоим каналам на границе разделения.
+  fork(): BandEnergy {
+    const copy = new BandEnergy(this.sr, this.out.length / BANDS);
+    copy.out.set(this.energy());
+    copy.tail = this.tail.slice();
+    copy.frames = this.frames;
+    copy.peak = this.peak;
+    return copy;
   }
 
   push(chunk: Float32Array): void {
@@ -389,7 +403,9 @@ export function xcorrFeatures(target: Features, ref: Features, minOverlap: numbe
   const m = ref.frames;
   const B = target.bands;
   if (n < 2 || m < 2 || n < minOverlap || m < minOverlap || n + m - 2 * minOverlap < 0) return null;
-  const size = nextPow2(n + m);
+  // Нужны только сдвиги от minOverlap − n до m − minOverlap. При таком периоде
+  // соседние копии этих сдвигов уже за пределами пересечения (≤ −n или ≥ m).
+  const size = nextPow2(n + m - minOverlap);
   const half = size >> 1;
   const accR = new Float64Array(size);
   const accI = new Float64Array(size);
@@ -495,11 +511,7 @@ export function xcorrFeatures(target: Features, ref: Features, minOverlap: numbe
   return { lo, scores };
 }
 
-// Точная задержка между двумя кусками волны. x[0] при нулевом сдвиге совпадает с y[off].
-// rival — высота самого сильного другого пика в пределах ±rivalLag относительно лучшего: эхо зала даёт второй пик
-// на своей задержке, и тогда неясно, какой из них — прямой звук. Ищется шире, чем сам сдвиг: отражение бывает
-// дальше окна поиска (y для этого берётся с запасом).
-export function gccPhat(x: Float32Array, y: Float32Array, sr: number, off: number, maxLag: number, rivalLag = maxLag): { lag: number; confidence: number; rival: number; rivalLag: number } | null {
+function gccInput(x: Float32Array, y: Float32Array, sr: number) {
   const size = nextPow2(x.length + y.length);
   const xr = new Float64Array(size);
   const xi = new Float64Array(size);
@@ -516,8 +528,52 @@ export function gccPhat(x: Float32Array, y: Float32Array, sr: number, off: numbe
   for (let j = 0; j < y.length; j++) yr[j] = y[j];
   fft(xr, xi, false);
   fft(yr, yi, false);
-  const loBin = Math.round((150 * size) / sr);
-  const hiBin = Math.round((Math.min(8000, sr / 2 - 1) * size) / sr);
+  return { xr, xi, yr, yi, size, sr };
+}
+
+type Band = readonly [number, number];
+
+// Точная задержка между двумя кусками волны. x[0] при нулевом сдвиге совпадает с y[off].
+// rival — высота самого сильного другого пика в пределах ±rivalLag относительно лучшего: эхо зала даёт второй пик
+// на своей задержке, и тогда неясно, какой из них — прямой звук. Ищется шире, чем сам сдвиг: отражение бывает
+// дальше окна поиска (y для этого берётся с запасом).
+export function gccPhat(x: Float32Array, y: Float32Array, sr: number, off: number, maxLag: number, rivalLag = maxLag, whitening: 1 | 0.75 = 1, band?: readonly [number, number]): { lag: number; confidence: number; rival: number; rivalLag: number } | null {
+  return gccPeak(gccInput(x, y, sr), off, maxLag, rivalLag, whitening, band);
+}
+
+// Для двух полос одни и те же входные спектры. После первой проверки
+// ненужные частоты можно отбросить, после второй освободить весь буфер.
+export function gccPhatBands(x: Float32Array, y: Float32Array, sr: number, radius: number,
+  low: Band, high: Band) {
+  const input = gccInput(x, y, sr);
+  const a = gccPeak(input, radius, radius, radius, 1, low, true);
+  if (!a) return null;
+  const b = gccPeak(input, radius, radius, radius, 1, high);
+  return b ? [a, b] as const : null;
+}
+
+function gccPeak(input: ReturnType<typeof gccInput>, off: number, maxLag: number, rivalLag: number,
+  whitening: 1 | 0.75, band?: Band, preserve = false) {
+  const { xr: ar, xi: ai, yr, yi, size, sr } = input;
+  const loBin = Math.round(((band?.[0] ?? 150) * size) / sr);
+  const hiBin = Math.round((Math.min(band?.[1] ?? 8000, sr / 2 - 1) * size) / sr);
+  if (band) {
+    // После нормировки PHAT почти пустая полоса может выглядеть убедительно.
+    // Проверяем наличие сигнала до нормировки, не меняя обычную сверку.
+    let ax = 0, ay = 0, bx = 0, by = 0;
+    for (let k = 1; k <= size / 2; k++) {
+      const px = ar[k] ** 2 + ai[k] ** 2, py = yr[k] ** 2 + yi[k] ** 2;
+      ax += px;
+      ay += py;
+      if (k >= loBin && k <= hiBin) {
+        bx += px;
+        by += py;
+      }
+    }
+    if (bx <= ax * 1e-5 || by <= ay * 1e-5) return null;
+  }
+  const xr = preserve ? new Float64Array(size) : ar;
+  const xi = preserve ? new Float64Array(size) : ai;
   for (let k = 0; k < size; k++) {
     const f = k <= size / 2 ? k : size - k;
     if (f < loBin || f > hiBin) {
@@ -525,9 +581,11 @@ export function gccPhat(x: Float32Array, y: Float32Array, sr: number, off: numbe
       xi[k] = 0;
       continue;
     }
-    const gr = yr[k] * xr[k] + yi[k] * xi[k];
-    const gi = yi[k] * xr[k] - yr[k] * xi[k];
-    const mag = Math.hypot(gr, gi) + 1e-12;
+    const gr = yr[k] * ar[k] + yi[k] * ai[k];
+    const gi = yi[k] * ar[k] - yr[k] * ai[k];
+    // Частичное выравнивание сохраняет больше веса у полос с сильным сигналом.
+    const power = Math.hypot(gr, gi) + 1e-12;
+    const mag = whitening === 1 ? power : power ** whitening;
     xr[k] = gr / mag;
     xi[k] = gi / mag;
   }

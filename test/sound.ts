@@ -74,6 +74,6 @@ export function fakeAudio(truth: Map<string, number>, silentIds = new Set<string
       const picked = pickChannel([s, s], FEAT_SR, peakDb, SILENCE_DB);
       return { feat: picked.feat, peakDb: picked.peakDb, channel: picked.channel };
     },
-    samples: async (c, start, dur) => record(truth.get(c.id)! + start * (rates.get(c.id) ?? 1), Math.min(dur, c.durationSec - start), FINE_SR, gain(c), seed(c, start, 2), { bursts, rate: rates.get(c.id), echo: echoes.get(c.id) }),
+    samples: async (c, start, dur) => record(truth.get(c.id)! + start * (rates.get(c.id) ?? 1), Math.min(dur, c.durationSec - start), FINE_SR, gain(c), seed(c, start, 2), { silent: silentIds.has(c.id), bursts, muteUntil: mutes.get(c.id), rate: rates.get(c.id), echo: echoes.get(c.id) }),
   };
 }

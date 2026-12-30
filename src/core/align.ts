@@ -17,16 +17,21 @@
 import type { Camera, ClipMeta, Issue, IssueAction, Placement, SyncResult } from './types.ts';
 import { createXcorrCache, FEAT_RATE, FINE_SR, gccPhat, hasAttacks as active, poolFeatures, sliceFeatures as slice, xcorrFeatures } from './audioFeatures.ts';
 import type { Features, XcorrCache } from './audioFeatures.ts';
+import { conflicts, FULL_REVIEW_SECONDS, reviewClip, type Proposal, type ReviewClip } from './spectralReview.ts';
+import { reviewLong, type LongSource } from './longReview.ts';
+import { firstLinks, competingEdge } from './firstLink.ts';
+import { BAND_MARGIN, bandEvidence, consistentVotes } from './bandRecovery.ts';
 import { correlate, SILENCE_DB } from './audioSync.ts';
 import type { AudioAnchor, AudioCameraResult, AudioFetch, AudioOptions, AudioPiece, AudioSyncResult, UnsureReason } from './audioSync.ts';
 import { continuesByName, roughClock } from './clipMeta.ts';
-import { isTrackTwin } from './sync.ts';
+import { isTrackTwin, runSync, withChannelPairs } from './sync.ts';
+import { numericChannels } from './recorderChannels.ts';
 import { formatDurationHuman, pluralRu } from './format.ts';
-import { cutBySize, FRAME_LIMIT, refineClips } from './refine.ts';
+import { cutBySize, refineClips, type RefineInput } from './refine.ts';
 
 const RATE = FEAT_RATE; // кадров отпечатка в секунду
 const POOL = 4; // грубый поиск — 25 кадров в секунду
-const MIN_OVERLAP = 12; // секунд общего звука, меньше — пару не сравниваем
+const MIN_OVERLAP = 12; // минимум общего звука для основного поиска
 const CANDIDATES = 6; // сколько лучших сдвигов пары проверять
 const PEAK_GUARD = 1.5; // кандидаты ближе 1,5 с друг к другу — один и тот же
 const WIN = 20; // секунд звука в окне проверки
@@ -431,22 +436,173 @@ function headResult(diffs: number[]): HeadResult {
   return { winner, t: tt, clear1, clear2 };
 }
 
+// Для отдельной короткой записи длинных окон может не хватить. Ищем только
+// около прогноза своих часов. Два участка предлагают сдвиг, два других
+// независимо проверяют его. Каналы и камеры не умножают число голосов.
+const MIN_RECOVERY = 3; // четыре независимых участка от 750 мс
+interface ShortMatch {
+  wholeProposal?: boolean;
+  conflictingPeak?: boolean;
+  window: number;
+  a: Piece;
+  b: Piece;
+  lag: number;
+  wins: { q: Piece; at: number; score: number }[];
+}
+
+function shortRecovery(p: Piece, refs: Piece[], placed: Map<number, number>, guess: number, radius: number): ShortMatch | null {
+  const H = Math.min(5, Math.floor(p.length * RATE / 4) / RATE);
+  if (p.members.length !== 1 || p.length < MIN_RECOVERY || p.length > SECOND_WIN || p.exact || p.control) return null;
+  const variants = (q: Piece) => q.alt ? [q, { ...q, feat: q.alt.feat, channel: q.alt.channel }] : [q];
+  const range = Math.round(radius * RATE);
+  const matches: ShortMatch[] = [];
+  const fallback: ShortMatch[] = [];
+  const proposals: number[] = [];
+  for (const q of refs) {
+    const start = placed.get(q.id)!;
+    const from = Math.max(0, start + radius - guess);
+    const to = Math.min(p.length, start + q.length - radius - guess);
+    if (to - from < 4 * H) continue;
+    const step = (to - from - H) / 3;
+    const frames = Math.round(H * RATE);
+    for (const a of variants(p)) for (const b of variants(q)) {
+      // Для клипа короче обычного окна ищем также по всей длине.
+      // Это только предложение, даже очень высокий пик требует сверки по полосам.
+      if (p.length < MIN_OVERLAP && from === 0 && to === p.length) {
+        const offset = (guess - start) * RATE;
+        const t = slice(a.feat!, 0, Math.round(p.length * RATE));
+        const r = slice(b.feat!, Math.round(offset) - range, t.frames + 2 * range);
+        const m = correlate(t, r, range, range);
+        if (m && m.score >= 0.12 && m.ratio >= 1.5 && Math.abs(m.lag) < range - RATE / 2) {
+          const lag = (m.lag + Math.round(offset) - offset) / RATE;
+          fallback.push({ a, b, lag, window: H, wholeProposal: true, wins: [{ q, at: guess + p.length / 2, score: m.score }] });
+        }
+      }
+      const probe = (index: number) => {
+        const u = from + step * index;
+        const t = slice(a.feat!, Math.round(u * RATE), frames);
+        if (!active(t)) return null;
+        const offset = (guess + u - start) * RATE;
+        const r = slice(b.feat!, Math.round(offset) - range, frames + 2 * range);
+        if (!active(r)) return null;
+        const m = correlate(t, r, range, range);
+        if (!m || m.score < CLEAR_SCORE || m.ratio < CLEAR_RATIO || Math.abs(m.lag) >= range - RATE / 2) return null;
+        return { lag: (m.lag + Math.round(offset) - offset) / RATE, at: guess + u + H / 2, score: m.score, q };
+      };
+      const first = probe(0);
+      if (!first) continue;
+      const last = probe(3);
+      if (!last || Math.abs(first.lag - last.lag) > SECOND_AGREE) continue;
+      const lag = (first.lag + last.lag) / 2;
+      proposals.push(lag);
+      const left = probe(1);
+      const right = probe(2);
+      if (!left || !right || Math.abs(left.lag - lag) > SECOND_AGREE || Math.abs(right.lag - lag) > SECOND_AGREE) continue;
+      matches.push({ a, b, lag, window: H, wins: [first, left, right, last] });
+    }
+  }
+  if (!matches.length && fallback.length) {
+    matches.push(...fallback);
+    proposals.push(...fallback.map(m => m.lag));
+  }
+  if (!matches.length || Math.max(...proposals) - Math.min(...proposals) > SECOND_AGREE) return null;
+  const weakest = (m: ShortMatch) => Math.min(...m.wins.map(w => w.score));
+  const best = matches.sort((x, y) => weakest(y) - weakest(x))[0];
+  // Не расширяем допуск, если целые записи дают разные места на разных каналах.
+  best.conflictingPeak = fallback.some(m => Math.abs(m.lag - best.lag) > SECOND_AGREE);
+  return best;
+}
+
+// Повтор за пределами прогноза часов тоже может идеально совпасть по волне.
+// Сравниваем целый клип с выбранным каналом опоры. Блоки перекрываются на
+// длину клипа, чтобы не потерять копию на стыке и не выделять БПФ на часы звука.
+function hasShortRival(match: ShortMatch, offset: number, shouldAbort?: () => boolean): boolean {
+  const ref = match.b.feat!;
+  const target = slice(match.a.feat!, 0, Math.round(match.a.length * RATE));
+  const step = 120 * RATE;
+  let local = 0;
+  let rival = 0;
+  for (let from = 0; from + target.frames <= ref.frames; from += step) {
+    if (shouldAbort?.()) return true;
+    const frames = Math.min(ref.frames - from, step + target.frames - 1);
+    const data = ref.data.subarray(from * ref.bands, (from + frames) * ref.bands);
+    const table = xcorrFeatures(target, { frames, bands: ref.bands, data }, target.frames);
+    if (!table) continue;
+    for (let i = 0; i < table.scores.length; i++) {
+      const distance = Math.abs((from + table.lo + i) / RATE - offset);
+      if (distance <= AGREE) local = Math.max(local, table.scores[i]);
+      else rival = Math.max(rival, table.scores[i]);
+    }
+  }
+  return local <= 0 || rival >= 0.8 * local;
+}
+
+async function confirmBands(match: ShortMatch, start: number, corrections: Record<string, number>, audio: AudioFetch, abort?: () => boolean): Promise<boolean> {
+  const { a, b } = match;
+  const target = a.members[0].clip;
+  const len = Math.floor(a.length * FINE_SR / 2) / FINE_SR;
+  const votes: number[] = [];
+  for (const u of [0, len]) {
+    if (abort?.()) return false;
+    const absolute = start + u - BAND_MARGIN;
+    const m = b.members.find(({ clip, p }) => {
+      const t = p.start + corrections[clip.id];
+      return hasAudio(clip) && t <= absolute && absolute + len + 2 * BAND_MARGIN <= t + clip.durationSec;
+    });
+    if (!m) return false;
+    const [x, y] = await Promise.all([
+      audio.samples(target, u, len, a.channel.get(target.id) ?? 0),
+      audio.samples(m.clip, absolute - (m.p.start + corrections[m.clip.id]), len + 2 * BAND_MARGIN, b.channel.get(m.clip.id) ?? 0),
+    ]);
+    if (!x || !y || x.length < len * FINE_SR - 1 || abort?.()) return false;
+    votes.push(...bandEvidence(x, y));
+    if (!votes.length) return false;
+  }
+  return consistentVotes(votes);
+}
+
+// Сверяем предложенное место по двум половинам относительно уточнённой опоры.
+// При недостатке данных или несогласии голосов исходную позицию сохраняем.
+async function confirmShortWave(match: ShortMatch, start: number, corrections: Record<string, number>, audio: AudioFetch): Promise<boolean> {
+  const { a, b } = match;
+  const target = a.members[0].clip;
+  const len = Math.min(2, a.length / 3);
+  const off = Math.round(FINE_RANGE * FINE_SR);
+  const lags: number[] = [];
+  for (const u of [0, a.length - len]) {
+    const absolute = start + u - FINE_RANGE;
+    const m = b.members.find(({ clip, p }) => {
+      const t = p.start + corrections[clip.id];
+      return hasAudio(clip) && t <= absolute && absolute + len + 2 * FINE_RANGE <= t + clip.durationSec;
+    });
+    if (!m) return false;
+    const [x, y] = await Promise.all([
+      audio.samples(target, u, len, a.channel.get(target.id) ?? 0),
+      audio.samples(m.clip, absolute - (m.p.start + corrections[m.clip.id]), len + 2 * FINE_RANGE, b.channel.get(m.clip.id) ?? 0),
+    ]);
+    if (!x || !y || x.length < len * FINE_SR * 0.9 || y.length < x.length + off) return false;
+    const g = gccPhat(x, y, FINE_SR, off, off);
+    if (!g || g.confidence < FINE_CONFIDENCE || g.rival > 0.8 || Math.abs(g.lag) > 0.01 * FINE_SR) return false;
+    lags.push(g.lag);
+  }
+  return Math.abs(lags[0] - lags[1]) <= 0.005 * FINE_SR;
+}
+
 // Очная проверка двух сдвигов-кандидатов на одних и тех же местах записи. Когда музыка повторяется,
 // окна совпадают при обоих сдвигах — отличают только неповторяющиеся звуки (кашель зала, другая часть пьесы).
 // Короткие окна по всей части, где оба сдвига дают общий звук: в каждом сравнивается, при каком сдвиге
 // звук совпадает лучше. Там, где музыка одинаковая, разница — просто шум, поэтому решает устойчивость
 // перевеса по всем окнам (t-критерий парных разностей) и явные победы — с перевесом больше шума.
 // winner: 1 — первый сдвиг лучше, 2 — второй, 0 — не различить.
-function headToHead(a: Piece, b: Piece, d1: number, d2: number): HeadResult {
+function headToHead(a: Piece, b: Piece, d1: number, d2: number, H = 5): HeadResult {
   const from = Math.max(0, d1, d2);
   const to = Math.min(a.length, d1 + b.length, d2 + b.length);
-  const H = 5; // секунд: в коротком окне редкий неповторяющийся звук весит заметнее
   const diffs: number[] = [];
-  for (let u = from; u + H <= to; u += H) {
-    const t = slice(a.feat!, Math.round(u * RATE), H * RATE);
+  for (let u = from; u + H <= to + 1e-8; u += H) {
+    const t = slice(a.feat!, Math.round(u * RATE), Math.round(H * RATE));
     if (!active(t)) continue;
     const at = (d: number) => {
-      const r = slice(b.feat!, Math.round((u - d) * RATE) - 3, H * RATE + 6);
+      const r = slice(b.feat!, Math.round((u - d) * RATE) - 3, Math.round(H * RATE) + 6);
       return correlate(t, r, 3, 3)?.score ?? 0;
     };
     diffs.push(at(d1) - at(d2));
@@ -457,17 +613,16 @@ function headToHead(a: Piece, b: Piece, d1: number, d2: number): HeadResult {
 // То же сравнение после независимого уточнения раскладки без кандидатов второго прохода. У каждого файла опоры
 // своё итоговое место: у длинного рекордера оно меняется на сотни миллисекунд от начала к концу. Нельзя заменять
 // эти места одним положением куска до уточнения: на TDV9013 временная опора давала ложные 7:0, итоговая — 1:1.
-function headToHeadRefined(a: Piece, b: Piece, shift: number, corrections: Record<string, number>): HeadResult {
-  const H = 5;
+function headToHeadRefined(a: Piece, b: Piece, shift: number, corrections: Record<string, number>, H = 5): HeadResult {
   // Пик у края ±30 мс ещё не означает равенство мест: на TDV6338 истинный пик был в 42 мс от кандидата.
   // Здесь сравниваем лучшие локальные совпадения в ±60 мс, а не сырые отпечатки ровно в предложенных точках.
   const marginFrames = 6;
   const margin = marginFrames / RATE;
   const diffs: number[] = [];
-  for (let u = 0; u + H <= a.length; u += H) {
+  for (let u = 0; u + H <= a.length + 1e-8; u += H) {
     const ma = memberAt(a, u, H);
     if (!ma || corrections[ma.clip.id] === undefined) continue;
-    const t = slice(a.feat!, Math.round(u * RATE), H * RATE);
+    const t = slice(a.feat!, Math.round(u * RATE), Math.round(H * RATE));
     if (!active(t)) continue;
     const at = (s: number): number | null => {
       const absolute = ma.p.start + corrections[ma.clip.id] + (u - ma.at) + s;
@@ -479,7 +634,7 @@ function headToHeadRefined(a: Piece, b: Piece, shift: number, corrections: Recor
       });
       if (!mb) return null;
       const v = mb.at + absolute - (mb.p.start + corrections[mb.clip.id]);
-      const r = slice(b.feat!, Math.round(v * RATE) - marginFrames, H * RATE + 2 * marginFrames);
+      const r = slice(b.feat!, Math.round(v * RATE) - marginFrames, Math.round(H * RATE) + 2 * marginFrames);
       return correlate(t, r, marginFrames, marginFrames)?.score ?? 0;
     };
     const candidate = at(shift);
@@ -598,6 +753,17 @@ function memberAgreement(a: Piece, b: Piece, d: number): { hits: number; tested:
   return { hits: locals.length, tested, d: locals.length ? median(locals) : d };
 }
 
+// Важна разность поправок по сторонам стыка. Ненулевая поправка с первого
+// клипа сама по себе не означает, что во время съёмки случился скачок.
+export function timecodeSteps(offsets: number[]): { index: number; delta: number }[] {
+  const steps: { index: number; delta: number }[] = [];
+  for (let i = 1; i < offsets.length; i++) {
+    const delta = offsets[i] - offsets[i - 1];
+    if (Math.abs(delta) > 0.1) steps.push({ index: i, delta });
+  }
+  return steps;
+}
+
 // Сбои тайм-кода внутри куска по клипам. Камера держит тайм-код между клипами, но после выключения (смена
 // аккумулятора) пересчитывает его по часам — и дальше все клипы сдвинуты на доли или целые секунды. Обычно это
 // находит уточнение, но при слабом общем звуке (трансляция с комментаторами) короткие клипы его порог не проходят.
@@ -696,7 +862,15 @@ function memberSlips(a: Piece, b: Piece, d: number): Map<string, number> {
       // Только если разбиение не разделило участок само: иначе совместный поиск усреднил бы разные сдвиги и стёр
       // найденный сбой на короткой паузе внутри.
       const uniform = assigned.slice(runStart, i).every((v) => Math.abs(v - here) < 0.05);
-      if (mm && uniform && Math.abs(joint - here) > 0.5 && ((mm.score >= 0.04 && mm.ratio >= 1.3) || (ownSays && mm.score >= 0.02 && mm.ratio >= 1.25))) {
+      // Короткий участок между паузами может не окупить два разреза даже при двух
+      // верных совпадениях. Для сдвига до полусекунды требуем сильный общий пик
+      // и согласие как минимум двух клипов с общим пиком в пределах 50 мс.
+      const distance = Math.abs(joint - here);
+      const strongJoint = mm && mm.score >= 0.04 && mm.ratio >= 1.3;
+      const supported = multi.trust !== 'anchor' && !multi.recorder && first.clip.tc && distance > 0.1 && distance <= 0.5 && strongJoint &&
+        own.length >= 2 && own.every((v) => Math.abs(v - joint) <= 0.05);
+      const large = distance > 0.5 && mm && (strongJoint || (ownSays && mm.score >= 0.02 && mm.ratio >= 1.25));
+      if (uniform && (large || supported)) {
         for (let k = runStart; k < i; k++) assigned[k] = joint;
       }
     }
@@ -745,10 +919,16 @@ function memberVotes(a: Piece, b: Piece, cache?: XcorrCache): number[] {
 
 type PairMeasure = { edge: Edge | null; borderline?: { edge: Edge; risk: number }; ambiguous: boolean };
 
+type VoteHit = { d: number; votes: number; windows: number; risk: number; checks: Check[] };
+type FieldHit = VoteHit & { status: 'edge' | 'borderline' };
+
+function reverseVote<T extends VoteHit>(r: T): T {
+  return { ...r, d: -r.d, checks: r.checks.map((c) => ({ ...c, at: c.at - c.local, local: -c.local })) };
+}
+
 // Голосование коротких окон вокруг кандидатов (см. FIELD_WIN). Возвращает лучший сдвиг, если он не случаен,
 // пограничный кандидат (который позже проверят часы камеры) или признак неоднозначности.
-function fieldVote(a: Piece, b: Piece, cands: number[], log: Log, trials: number, riskLimit: number): { status: 'edge' | 'borderline'; d: number; votes: number; windows: number; risk: number; checks: Check[] } | 'ambiguous' | null {
-  type VoteHit = { d: number; votes: number; windows: number; risk: number; checks: Check[] };
+function fieldVote(a: Piece, b: Piece, cands: number[], log: Log, trials: number, riskLimit: number, retry?: VoteHit[]): FieldHit | 'ambiguous' | null {
   const passed: VoteHit[] = [];
   const borderline: VoteHit[] = [];
   const borderLimit = Math.max(riskLimit, FIELD_BORDERLINE_RISK);
@@ -757,6 +937,11 @@ function fieldVote(a: Piece, b: Piece, cands: number[], log: Log, trials: number
     const to = Math.min(a.length, d + b.length);
     if (to - from < FIELD_WIN) continue;
     const count = Math.min(FIELD_MAX, Math.floor((to - from - FIELD_WIN) / FIELD_STEP) + 1);
+    // Даже при полном согласии всех окон риск может быть слишком большим.
+    // Пропуск тихих окон лишь уменьшает число голосов. Учитываем и проверку половин.
+    if (count < 3) continue;
+    const floor = chance(count, count, FIELD_CELL / FIELD_S) * (FIELD_S / FIELD_CELL) * cands.length * trials;
+    if (floor >= borderLimit && (!retry || floor / 2 >= riskLimit)) continue;
     const step = count > 1 ? (to - from - FIELD_WIN) / (count - 1) : 0;
     const found: { u: number; local: number; score: number; ratio: number }[] = [];
     for (let k = 0; k < count; k++) {
@@ -787,12 +972,17 @@ function fieldVote(a: Piece, b: Piece, cands: number[], log: Log, trials: number
     const cells = FIELD_S / FIELD_CELL;
     const risk = chance(votes, n, FIELD_CELL / FIELD_S) * cells * cands.length * trials;
     log(`    поле ±${FIELD_S} с вокруг ${d.toFixed(2)}: окон по ${FIELD_WIN} с ${n}, сошлись ${votes} на ${center.toFixed(3)}, риск случайности ${risk.toExponential(1)}`);
-    if (risk >= borderLimit) continue;
+    // Для повторной проверки сохраняем только большинство в пределах бюджета одного
+    // направления. Для обычного решения по окнам по-прежнему учитываются обе попытки.
+    const candidate = retry && votes * 2 > n && risk / 2 < riskLimit;
+    if (!candidate && risk >= borderLimit) continue;
     // Точки сверки — окна, сошедшиеся в ячейке; at сдвинут так, чтобы середина окна считалась как у 20-секундных.
     const checks: Check[] = found.map((f) => ({ at: f.u - (WIN - FIELD_WIN) / 2, local: Number.isFinite(f.local) ? f.local : d, score: f.score, ratio: f.ratio, agree: Number.isFinite(f.local) && Math.abs(f.local - center) <= FIELD_CELL }));
     const agreed = found.filter((f) => Number.isFinite(f.local) && Math.abs(f.local - center) <= FIELD_CELL);
     const meanRatio = agreed.length ? agreed.reduce((s, f) => s + f.ratio, 0) / agreed.length : 0;
     const hit: VoteHit = { d: center, votes, windows: n, risk, checks };
+    if (candidate) retry.push(hit);
+    if (risk >= borderLimit) continue;
     if (risk < riskLimit) passed.push(hit);
     else if (meanRatio >= FIELD_BORDERLINE_RATIO) borderline.push(hit);
   }
@@ -805,6 +995,71 @@ function fieldVote(a: Piece, b: Piece, cands: number[], log: Log, trials: number
   borderline.sort((x, y) => x.risk - y.risk);
   if (borderline.some((x) => Math.abs(x.d - borderline[0].d) > PEAK_GUARD)) return null;
   return { status: 'borderline', ...borderline[0] };
+}
+
+// Окна перекрываются. Проверяем спорный сдвиг на всём отпечатке с полным разрешением,
+// затем на двух непересекающихся половинах общей записи. Новых голосов не добавляем.
+function confirmHalves(a: Piece, b: Piece, left: VoteHit[], right: VoteHit[], log: Log): FieldHit | null {
+  if (!left.length && !right.length) return null;
+  const candidates = [...left, ...right.map(reverseVote)].sort((x, y) => x.risk - y.risk);
+  const best = candidates[0];
+  if (candidates.some((x) => Math.abs(x.d - best.d) > FIELD_CELL)) return null;
+
+  const x = a.feat!;
+  const y = b.feat!;
+  // correlate требует пересечения хотя бы 60% шаблона. Выбираем длинный
+  // шаблон в обоих порядках камер и ищем по всему диапазону, без подсказки часов.
+  const longer = x.frames >= y.frames;
+  const peak = longer ? correlate(x, y, 0, x.frames) : correlate(y, x, 0, y.frames);
+  if (!peak || peak.ratio < CLEAR_RATIO) return null;
+  const lag = longer ? -peak.lag : peak.lag;
+  const d = lag / RATE;
+  if (Math.abs(d - best.d) > FIELD_CELL) return null;
+  const ax = Math.max(0, Math.round(lag));
+  const by = Math.max(0, Math.round(-lag));
+  const half = Math.floor(Math.min(x.frames - ax, y.frames - by) / 2);
+  if (half < FIELD_WIN * RATE) return null;
+  for (const i of [0, half]) {
+    const m = correlate(slice(x, ax + i, half), slice(y, by + i, half), 0, FIELD_S * RATE);
+    // Срезы начинаются с целых отсчётов. Сравниваем с дробной оценкой общего
+    // пика, чтобы округление на границе отсчётов не отбрасывало верную пару.
+    if (!m || Math.abs(ax - by - m.lag - lag) >= 0.5) return null;
+  }
+  log(`    сверка двух половин: ${d.toFixed(3)} с, преимущество общего пика ×${peak.ratio.toFixed(2)}`);
+  return { ...best, d, status: 'edge' };
+}
+
+// В коротком окне шаблон и область поиска разной длины. Меняем их местами,
+// учитывая обе попытки в риске. Одни и те же окна нельзя засчитывать дважды.
+function verifyDirections(a: Piece, b: Piece, cands: number[], log: Log, trials: number, riskLimit: number): ReturnType<typeof fieldVote> {
+  // Обратный поиск нужен, когда ни в один клип не помещаются три обычных окна.
+  if (a.members.length !== 1 || b.members.length !== 1 || Math.max(a.length, b.length) >= WIN + 2 * STEP) return fieldVote(a, b, cands, log, trials, riskLimit);
+  const left: VoteHit[] = [];
+  const right: VoteHit[] = [];
+  const forward = fieldVote(a, b, cands, log, trials * 2, riskLimit, left);
+  if (forward === 'ambiguous') return forward;
+  log('    короткие окна в обратном направлении');
+  const reverse = fieldVote(b, a, cands.map((d) => -d), log, trials * 2, riskLimit, right);
+  if (reverse === 'ambiguous') return reverse;
+  // На маленькой съёмке порог пары мягче. Односторонняя связь требует
+  // большинства окон и того же ограничения риска, что проверка по часам.
+  if (!forward || !reverse) {
+    const single = forward ?? reverse;
+    if (!single || single.votes * 2 <= single.windows || single.risk >= FIELD_BORDERLINE_RISK) {
+      return confirmHalves(a, b, left, right, log);
+    }
+    return forward ?? reverseVote(single);
+  }
+  if (Math.abs(forward.d + reverse.d) > FIELD_CELL) return 'ambiguous';
+  // В обоих направлениях видны те же события. Если большинства нет ни в одном,
+  // требуем подтверждение на обеих половинах, сохраняя исходную оценку сдвига.
+  if (forward.votes * 2 <= forward.windows && reverse.votes * 2 <= reverse.windows
+    && !confirmHalves(a, b, [forward], [reverse], log)) return null;
+  if (forward.risk === reverse.risk) {
+    // При равной поддержке середина двух близких оценок не зависит от порядка.
+    return { ...forward, d: (forward.d - reverse.d) / 2 };
+  }
+  return forward.risk < reverse.risk ? forward : reverseVote(reverse);
 }
 
 // Сравнение пары кусков: лучший проверенный сдвиг или null. trials — сколько раз эта пара уже сравнивалась другими
@@ -851,7 +1106,7 @@ function measurePair(a: Piece, b: Piece, log: Log, trials: number, riskLimit: nu
     }
     // Общая часть короткая — окон по 20 с слишком мало, чтобы решить по вероятности: голосуют короткие окна.
     if (tried.length && tried.every((x) => x.tested < PROBABLE_MIN)) {
-      const f = fieldVote(a, b, tried.map((x) => x.d), log, trials, riskLimit);
+      const f = verifyDirections(a, b, tried.map((x) => x.d), log, trials, riskLimit);
       if (f === 'ambiguous') {
         log('    итог: неоднозначно — короткие окна сошлись на разных сдвигах');
         return { edge: null, ambiguous: true };
@@ -1304,10 +1559,9 @@ function components(nodes: number[], edges: Edge[]): number[][] {
 }
 
 // Член куска, который звучит в момент u (секунды от начала куска).
-// Сколько мест подтвердило совпадение. «Не случайность» — только когда мест много: одно-два совпадения бывают
-// и случайно, об этом прямо и говорим.
+// Совпадения могут относиться к одному и тому же событию на нескольких дорожках.
 function evidence(confirmed: number): string {
-  if (confirmed >= 3) return `Звук совпал в ${pluralRu(confirmed, 'месте', 'местах', 'местах')} по всей общей записи — случайно так не совпадает.`;
+  if (confirmed >= 3) return `Совпадений звука при сверке — ${confirmed}.`;
   if (confirmed > 0) return `Звук совпал лишь в ${pluralRu(confirmed, 'месте', 'местах', 'местах')} — этого мало, чтобы исключить случайность.`;
   return 'Место найдено по звуку всей записи целиком.';
 }
@@ -1343,24 +1597,23 @@ export function clockCompanies(items: { id: number; err: number; length: number 
 }
 
 export async function alignByAudio(cameras: Camera[], coarse: SyncResult, audio: AudioFetch & { whole?: (clip: ClipMeta) => Promise<AudioPiece | null> }, opts: AudioOptions): Promise<AudioSyncResult> {
-  const pieces = buildPieces(cameras, coarse, opts);
+  let pieces = buildPieces(cameras, coarse, opts);
   const issues: Issue[] = [];
   const lines: string[] = [];
   const log: Log = (line) => {
     lines.push(line);
     if (DEBUG) console.log(line);
   };
-  for (const p of pieces) {
-    log(`кусок ${p.cameraId}#${p.id}: ${p.members.length} клип(ов), ${p.length.toFixed(1)} с, доверие ${p.trust}${p.recorder ? ', только звук' : ''}: ${p.members.map((m) => `${m.clip.name}@${m.at.toFixed(2)}`).join(', ')}`);
-  }
   const nameOf = (id: string) => cameras.find((c) => c.id === id)?.name ?? '';
   const whole = audio.whole ?? ((c: ClipMeta) => audio.features(c, 0, c.durationSec));
 
   // Ход работы: чтение звука, сравнение пар, точная сверка. Оценка оставшегося только уменьшается.
-  const audible = pieces.filter((p) => opts.isEnabled(p.cameraId) && p.members.some((m) => hasAudio(m.clip)));
+  const audiblePieces = (items: Piece[]) => items.filter((p) => opts.isEnabled(p.cameraId) && p.members.some((m) => hasAudio(m.clip)));
+  let audible = audiblePieces(pieces);
   const clipsToRead = audible.flatMap((p) => p.members.filter((m) => hasAudio(m.clip)));
   let done = 0;
-  let left = 2 * clipsToRead.length + (audible.length * (audible.length - 1)) / 2 + audible.length * 2;
+  const maxPairs = (audible.length * (audible.length - 1)) / 2;
+  let left = (audio.spectral ? 3 : 2) * clipsToRead.length + maxPairs + audible.length * 2;
   const tick = (n = 1) => {
     done += n;
     left = Math.max(0, left - n);
@@ -1375,14 +1628,40 @@ export async function alignByAudio(cameras: Camera[], coarse: SyncResult, audio:
   });
 
   // 1. Отпечаток каждого куска по всей длине.
-  const read = await pool(clipsToRead, 3, async (m) => {
-    if (opts.shouldAbort?.()) return { m, piece: null };
-    const piece = await whole(m.clip);
-    tick();
-    return { m, piece };
+  // Чередуем разные диски при запуске. Порядок клипов в самом расчёте
+  // остаётся исходным, даже если чтения завершились в другом порядке.
+  const counts = new Map<string, number>();
+  const order = clipsToRead.map((m, i) => {
+    const disk = opts.readOrder?.(m.clip) ?? '';
+    const rank = counts.get(disk) ?? 0;
+    counts.set(disk, rank + 1);
+    return { m, i, rank };
   });
+  if (counts.size > 1) order.sort((a, b) => a.rank - b.rank);
+  let loaded = 0;
+  opts.onPhase?.('reading', 0, order.length);
+  const read = await pool(order, 3, async ({ m, i }) => {
+    if (opts.shouldAbort?.()) return { m, i, piece: null };
+    const piece = await whole(m.clip);
+    opts.onPhase?.('reading', ++loaded, order.length);
+    tick();
+    return { m, i, piece };
+  });
+  if (counts.size > 1) read.sort((a, b) => a.i - b.i);
   if (opts.shouldAbort?.()) return abortedResult();
   const got = new Map(read.map((r) => [r.m.clip.id, r.piece]));
+  const channelPairs = numericChannels(cameras, got);
+  if (channelPairs.length) {
+    cameras = withChannelPairs(cameras, channelPairs);
+    coarse = runSync(cameras);
+    pieces = buildPieces(cameras, coarse, opts);
+    audible = audiblePieces(pieces);
+    for (const [a, b] of channelPairs) log(`Общее начало каналов подтверждено звуком: ${a}, ${b}`);
+  }
+  const unreadable = new Set(read.filter((r) => !r.piece).map((r) => r.m.clip.id));
+  for (const p of pieces) {
+    log(`кусок ${p.cameraId}#${p.id}: ${p.members.length} клип(ов), ${p.length.toFixed(1)} с, доверие ${p.trust}${p.recorder ? ', только звук' : ''}: ${p.members.map((m) => `${m.clip.name}@${m.at.toFixed(2)}`).join(', ')}`);
+  }
   for (const p of audible) {
     const frames = Math.max(1, Math.ceil(p.length * RATE) + 1);
     const data = new Float32Array(frames * 12);
@@ -1422,6 +1701,9 @@ export async function alignByAudio(cameras: Camera[], coarse: SyncResult, audio:
   const countByCamera = new Map<string, number>();
   for (const p of live) countByCamera.set(p.cameraId, (countByCamera.get(p.cameraId) ?? 0) + 1);
   const comparisons = (live.length ** 2 - [...countByCamera.values()].reduce((s, n) => s + n ** 2, 0)) / 2;
+  // После чтения известны реальные пары. Не отправляем события прогресса
+  // для пропусков внутри камеры и фрагментов без пригодного звука.
+  left -= maxPairs - comparisons;
   const riskLimit = pairRiskLimit(comparisons);
   log(`бюджет случайных слабых связей: пар ${comparisons}, порог пары ${riskLimit.toExponential(2)}, ожидаемых ложных не более ${(comparisons * riskLimit).toFixed(2)}`);
   const edges: Edge[] = [];
@@ -1429,6 +1711,8 @@ export async function alignByAudio(cameras: Camera[], coarse: SyncResult, audio:
   const ambiguousOf = new Set<number>();
   const triedOf = new Set<number>();
   const xcorrCache = createXcorrCache();
+  let compared = 0;
+  opts.onPhase?.('pairs', 0, comparisons);
   let lastYield = Date.now();
   try {
     for (let i = 0; i < live.length; i++) {
@@ -1436,16 +1720,18 @@ export async function alignByAudio(cameras: Camera[], coarse: SyncResult, audio:
         if (opts.shouldAbort?.()) return abortedResult();
         if (Date.now() - lastYield >= 25) {
           await new Promise<void>((r) => setTimeout(r, 0));
+          await opts.waitIfPaused?.();
           lastYield = Date.now();
           if (opts.shouldAbort?.()) return abortedResult();
         }
         const a = live[i];
         const b = live[j];
-        tick();
         if (a.cameraId === b.cameraId) continue;
+        tick();
         triedOf.add(a.id);
         triedOf.add(b.id);
         const r = measureWithAlt(a, b, log, riskLimit, xcorrCache);
+        opts.onPhase?.('pairs', ++compared, comparisons);
         if (r.edge) edges.push(r.edge);
         else if (r.borderline) borderlineEdges.push(r.borderline);
         if (r.ambiguous) {
@@ -1510,8 +1796,19 @@ export async function alignByAudio(cameras: Camera[], coarse: SyncResult, audio:
   };
 
   // 5 (до сборки). Точная сверка по волне для каждой найденной пары.
-  for (const e of edges) await fineMeasureEdge(e);
-  tick(audible.length);
+  // Распределяем прежний вес этапа по мере проверки связей. На длинных
+  // записях эта работа занимает минуты, обновления нужны уже во время сверки.
+  let fineDone = 0;
+  opts.onPhase?.('wave', 0, edges.length);
+  for (const [i, e] of edges.entries()) {
+    await fineMeasureEdge(e);
+    opts.onPhase?.('wave', i + 1, edges.length);
+    const next = Math.floor(((i + 1) * audible.length) / edges.length);
+    if (next > fineDone) tick(next - fineDone);
+    fineDone = next;
+  }
+  if (!edges.length) tick(audible.length);
+  opts.onPhase?.('layout');
   for (const e of edges) applySharedTc(e);
 
   // 3. Сборка. Вынесено в функцию, чтобы после добавления пограничных связей, подтверждённых часами, пересобрать группы начисто.
@@ -1540,7 +1837,6 @@ export async function alignByAudio(cameras: Camera[], coarse: SyncResult, audio:
       return b[0] - a[0] || b[1] - a[1] || b[2] - a[2];
     });
     const errorsAt = (cameraId: string): ClockError[] => pieces.filter((p) => p.cameraId === cameraId && placed.has(p.id) && !p.fileClock).map((p) => ({ at: p.prior, c: placed.get(p.id)! - p.prior, len: soloLength(p) }));
-    const apart: number[][] = []; // группы, которые встали по своим часам отдельно от главной
     const pending: number[][] = []; // группы, вставшие по часам, — для моста
     for (const comp of ordered) {
       const ps = comp.map((n) => pieces[n]);
@@ -1563,9 +1859,7 @@ export async function alignByAudio(cameras: Camera[], coarse: SyncResult, audio:
       } else if (voters.length) {
         shift = agreeingClocks(voters.map((p) => ({ device: p.cameraId, v: p.prior - pos.get(p.id)!, weak: p.trust === 'weak', exact: p.exact })));
         logs.push(`время группы — по часам: ${voters.map((p) => `${p.cameraId}#${p.id} ${(p.prior - pos.get(p.id)! - shift).toFixed(2)} с`).join(', ')}`);
-        if (comp !== ordered[0] && comp.length > 1) apart.push(comp);
       } else if (comp.length > 1 || triedOf.has(comp[0])) {
-        if (comp !== ordered[0] && comp.length > 1) apart.push(comp);
         // Группа только из устройств с неверной датой: кладём в начало съёмки.
         shift = sessionStart - Math.min(...comp.map((n) => pos.get(n)!));
       } else {
@@ -1574,7 +1868,7 @@ export async function alignByAudio(cameras: Camera[], coarse: SyncResult, audio:
       if (comp !== ordered[0] && !hard.length && comp.length > 1) pending.push(comp);
       for (const n of comp) if (comp.length > 1 || pieces[n].trust === 'anchor') placed.set(n, pos.get(n)! + shift);
     }
-    return { pos, used, dropped, comps, ordered, placed, apart, pending, logs };
+    return { pos, used, dropped, comps, ordered, placed, pending, logs };
   };
 
   const nodes = live.map((p) => p.id);
@@ -1629,7 +1923,7 @@ export async function alignByAudio(cameras: Camera[], coarse: SyncResult, audio:
     }
   }
   for (const line of state.logs) log(line);
-  const { pos, used, dropped, comps, ordered, placed, apart, pending } = state;
+  const { pos, used, dropped, comps, ordered, placed, pending } = state;
   // Поиск группы в поле ±BRIDGE_S вокруг места по часам: короткие окна, не перекрывающие друг друга, по всем местам,
   // где её куски звучат вместе с уже поставленными кусками других устройств. Каждое окно даёт лучший пик в поле;
   // случайные пики разбросаны, настоящие сходятся до сотых — как во втором проходе. null — сравнивать не с чем.
@@ -1680,7 +1974,6 @@ export async function alignByAudio(cameras: Camera[], coarse: SyncResult, audio:
   // на 0,63 с мимо. Сверка с группой, которая сама стоит по часам, ничего не доказывает — только с подтверждёнными.
   // Круги — пока находятся новые группы: найденная становится опорой для следующих.
   const trusted = new Set<number>([...(ordered[0] ?? []), ...pieces.filter((p) => p.trust === 'anchor').map((p) => p.id)]);
-  const bridgeTested = new Map<number[], number>();
   const label = (comp: number[]) => comp.map((n) => `${pieces[n].cameraId}#${n}`).join(' + ');
   // Где искать группу: место по часам, которое ей досталось, и место по часам каждого её устройства, чьи записи уже
   // подтверждены звуком, — в том числе петличек с датой файла. На зашумлённом отчёте тестера группа «последний файл Zoom +
@@ -1702,9 +1995,7 @@ export async function alignByAudio(cameras: Camera[], coarse: SyncResult, audio:
       if (comp.some((n) => trusted.has(n))) continue;
       const cands = candidatesOf(comp);
       const results = cands.map((c) => ({ c, b: bridge(comp, c, trusted, cands.length) }));
-      const tested = Math.max(0, ...results.map((r) => r.b?.tested ?? 0));
       if (!results.some((r) => r.b)) continue;
-      bridgeTested.set(comp, tested);
       const hits = results.filter((r) => r.b && r.b.lag !== null).map((r) => ({ at: r.c + r.b!.lag!, b: r.b! }));
       const distinct = hits.filter((h, i) => !hits.slice(0, i).some((x) => Math.abs(x.at - h.at) < 0.1));
       for (const r of results) if (r.b) log(`мост группы ${label(comp)} от места ${(r.c - (placed.get(comp[0])! - pos.get(comp[0])!)).toFixed(2)} с: окон ${r.b.tested}, согласных ${r.b.votes}, риск случайности ${r.b.risk.toExponential(1)}${r.b.lag !== null ? `, поправка ${r.b.lag.toFixed(3)} с` : ' — не найден'}`);
@@ -1717,19 +2008,13 @@ export async function alignByAudio(cameras: Camera[], coarse: SyncResult, audio:
         placed.set(n, pos.get(n)! + to);
         trusted.add(n);
       }
-      const i = apart.indexOf(comp);
-      if (i >= 0) apart.splice(i, 1);
       found = true;
     }
   }
-  // Не подтверждена звуком, а звучала одновременно с записями других устройств (подтверждёнными или нет) — её место по
-  // часам надо проверить. Без пометки остаётся только группа, рядом с которой никто не писал: сверять её было не с чем.
-  const overlapsOthers = (comp: number[]) => comp.some((n) => {
-    const p = pieces[n];
-    const s0 = placed.get(n)!;
-    return pieces.some((q) => q.cameraId !== p.cameraId && q.feat && placed.has(q.id) && !comp.includes(q.id) && Math.min(s0 + p.length, placed.get(q.id)! + q.length) - Math.max(s0, placed.get(q.id)!) >= MIN_OVERLAP);
-  });
-  for (const comp of pending) if (!comp.some((n) => trusted.has(n)) && !apart.includes(comp) && ((bridgeTested.get(comp) ?? 0) > 0 || overlapsOthers(comp))) apart.push(comp);
+  // Совпадение внутри группы не подтверждает её положение после паузы.
+  // В pending только группы из нескольких кусков без жёсткой опоры.
+  // Успешный мост подтверждает их целиком, в том числе через промежуточную группу.
+  const apart = pending.filter((comp) => !comp.some((n) => trusted.has(n)));
 
   // Предохранитель: записи одного рекордера, которые звук развёл по ошибке часов. Часы рекордера ошибаются одинаково,
   // и записи с другой ошибкой — либо правда (у Zoom тестера звук второго и третьего файлов стоял на 74,5 с раньше их меток), либо
@@ -1772,11 +2057,11 @@ export async function alignByAudio(cameras: Camera[], coarse: SyncResult, audio:
   // одинаково, значит, его место известно с точностью до секунд. Голосуют минутные окна со всеми записями, звучащими в это
   // время: у каждого — лучший пик в этом поле, даже слабый. Случайные пики разбросаны по полю, настоящие сходятся до сотых.
   // На зале тестера: 34 окна из 92 в одной ячейке, у того же поля со сдвигом на минуты — 4–5.
-  const secondPlaced = new Set<number>(); // встали вторым проходом: в узком поле у своих часов, со своей проверкой на случайность
-  const secondCandidates: { p: Piece; start: number; guess: number; wins: { q: Piece; at: number; score: number }[] }[] = [];
+  const secondCandidates: { p: Piece; start: number; guess: number; recovery?: ShortMatch; wins: { q: Piece; at: number; score: number }[] }[] = [];
   const acceptedSecond: typeof secondCandidates = [];
-  const second = live.filter((p) => !placed.has(p.id) && p.feat && p.length >= MIN_OVERLAP).sort((x, y) => y.length - x.length || x.id - y.id);
+  const second = live.filter((p) => !placed.has(p.id) && p.feat && p.length >= MIN_RECOVERY).sort((x, y) => y.length - x.length || x.id - y.id);
   for (const p of second) {
+    if (opts.shouldAbort?.()) return abortedResult();
     // Только записи, чьё место подтверждено звуком: группа, стоящая по часам (не связанная с остальными), — не опора ни
     // для догадки о часах, ни для сверки. Иначе запись встаёт рядом с чужой ошибкой (на зашумлённом отчёте тестера
     // запись петлички ушла за Zoom, стоявшим по меткам на 74 с мимо, — без пометки).
@@ -1820,40 +2105,58 @@ export async function alignByAudio(cameras: Camera[], coarse: SyncResult, audio:
     const width = 2 * SECOND_AGREE;
     const risk = best.length ? chance(best.length, tested, width / (2 * S)) * ((2 * S) / width) : 1;
     log(`второй проход ${p.cameraId}#${p.id}: поле ±${S.toFixed(1)} с, окон ${tested}, согласных ${best.length}, риск случайности ${risk.toExponential(1)}`);
-    if (best.length < SECOND_MIN_VOTES || risk >= SECOND_CHANCE) continue;
-    const lag = median(best.map((x) => x.lag));
-    const headChecks = pieces.filter((q) => q.cameraId !== p.cameraId && q.feat && placed.has(q.id) && trusted.has(q.id)).map((q) => {
+    const refs = pieces.filter((q) => q.cameraId !== p.cameraId && q.feat && placed.has(q.id) && trusted.has(q.id));
+    const strong = best.length >= SECOND_MIN_VOTES && risk < SECOND_CHANCE;
+    const recovery = strong || ambiguousOf.has(p.id) ? undefined : shortRecovery(p, refs, placed, guess, S) ?? undefined;
+    if (!strong && !recovery) continue;
+    const lag = recovery?.lag ?? median(best.map((x) => x.lag));
+    const headChecks = refs.map((q) => {
       const at = placed.get(q.id)!;
       return { q, h: headToHead(p, q, at - (guess + lag), at - guess) };
     });
+    if (recovery) {
+      const { a, b } = recovery;
+      const at = placed.get(b.id)!;
+      const h = headToHead(a, b, at - (guess + lag), at - guess, recovery.window);
+      if (h.winner !== 1 || !secondCandidateNeedsPlacement(lag)) continue;
+      headChecks.push({ q: b, h });
+      log(`короткая запись ${p.cameraId}#${p.id}: ${recovery.wholeProposal ? 'поиск по всему клипу' : 'два поисковых и два проверочных окна'}, сдвиг ${lag.toFixed(3)} с`);
+    }
     if (DEBUG) for (const x of headChecks) log(`  очная проверка второго прохода ${p.cameraId}#${p.id} против ${x.q.cameraId}#${x.q.id}: ${x.h.winner === 1 ? 'поправка' : x.h.winner === 2 ? 'исходное место' : 'не различить'}, t=${x.h.t.toFixed(1)}, явных ${x.h.clear1}:${x.h.clear2}`);
     if (!secondShiftConfirmed(lag, headChecks.map((x) => x.h))) {
       log(`    итог: поправка ${lag.toFixed(3)} с не подтверждена очной проверкой — остаётся догадка по часам`);
       continue;
     }
     // Пока это лишь кандидат: окончательная проверка — на раскладке, уточнённой без всех таких кандидатов.
-    secondCandidates.push({ p, start: guess + lag, guess, wins: best.map(({ q, at, score }) => ({ q, at, score })) });
-    placed.set(p.id, guess + lag);
-    secondPlaced.add(p.id);
-    trusted.add(p.id);
+    // Кандидат не может подтвердить другой клип до независимой проверки.
+    secondCandidates.push({ p, start: guess + lag, guess, recovery, wins: recovery?.wins ?? best.map(({ q, at, score }) => ({ q, at, score })) });
   }
 
 
-  // Сбои тайм-кода внутри кусков, найденные по клипам.
+  // Отброшенная при решении связь не может менять положение отдельных клипов.
   const slipOf = new Map<string, number>();
-  for (const e of edges) for (const [id, v] of e.slips ?? []) slipOf.set(id, v);
+  const usedSet = new Set(used);
   for (const e of edges) {
-    if (!e.slips?.size) continue;
-    const p = pieces[pieces[e.a].members.length >= pieces[e.b].members.length ? e.a : e.b];
-    const most = Math.max(...[...e.slips.values()].map(Math.abs));
-    log(`сбои тайм-кода ${p.cameraId}#${p.id} по клипам: ${e.slips.size} клипов, до ${most.toFixed(2)} с`);
+    if (!usedSet.has(e) || !e.slips?.size) continue;
+    for (const [id, v] of e.slips) slipOf.set(id, v);
+  }
+  for (const p of pieces) {
+    const changes = timecodeSteps(p.members.map((m) => slipOf.get(m.clip.id) ?? 0));
+    if (!changes.length) continue;
+    const first = p.members[changes[0].index].clip;
+    const most = Math.max(...changes.map((step) => Math.abs(step.delta)));
+    const affected = p.members.filter((m) => slipOf.has(m.clip.id)).length;
+    const where = changes.slice(0, 5).map(({ index, delta }) =>
+      `${p.members[index].clip.name} (${delta > 0 ? '+' : ''}${Math.round(delta * 1000)} мс)`
+    ).join(', ') + (changes.length > 5 ? '…' : '');
+    log(`изменения поправки тайм-кода ${p.cameraId}#${p.id}: ${where}`);
     issues.push(issue({
       severity: 'info',
       cameraId: p.cameraId,
-      clipId: [...e.slips.keys()][0],
-      title: `«${nameOf(p.cameraId)}»: тайм-код сбивался после пауз — до ${most < 1 ? `${Math.round(most * 1000)} мс` : `${most.toFixed(1).replace('.', ',')} с`}`,
-      details: `${pluralRu(e.slips.size, 'клип', 'клипа', 'клипов')} после сбоя поставлены по звуку: каждый клип найден отдельно, и подряд идущие клипы согласно показали сдвиг. Так бывает, когда камеру выключали — при включении она пересчитывает тайм-код по часам.`,
-      actions: [{ kind: 'show-clip', clipId: [...e.slips.keys()][0] }],
+      clipId: first.id,
+      title: `«${nameOf(p.cameraId)}»: поправка тайм-кода менялась после пауз — до ${most < 1 ? `${Math.round(most * 1000)} мс` : `${most.toFixed(1).replace('.', ',')} с`}`,
+      details: `Расчётные границы участков: ${where}. Клипов с поправкой: ${affected}. Для клипов без собственного совпадения использованы соседние записи. Проверьте стыки, особенно если во время паузы камеру выключали.`,
+      actions: [{ kind: 'show-clip', clipId: first.id }],
     }));
   }
 
@@ -1931,28 +2234,49 @@ export async function alignByAudio(cameras: Camera[], coarse: SyncResult, audio:
   const exactClips = new Set(pieces.filter((p) => p.exact).flatMap((p) => p.members.map((m) => m.clip.id)));
   for (const p of pieces) if (p.trust === 'anchor') for (const m of p.members) (p.control ? softClips.set(m.clip.id, CONTROL_SIGMA) : fixedClips.add(m.clip.id));
   for (const e of edges) if (e.sound !== undefined) for (const n of [e.a, e.b]) for (const m of pieces[n].members) { fixedClips.add(m.clip.id); softClips.delete(m.clip.id); }
-  const refine = (logFn: Log, withTick = false) => refineClips({
+  // Расширенная сверка не создаёт связей и не меняет положение группы
+  // через третью камеру. Берём только принятые изолированные пары.
+  const roughPairs: [string, string][] = [];
+  if (audio.spectral) {
+    const manual = new Set(cameras.filter(c => c.manualShiftSec).map(c => c.id));
+    const degree = new Map<number, number>();
+    for (const e of used) for (const id of [e.a, e.b]) degree.set(id, (degree.get(id) ?? 0) + 1);
+    for (const e of used) {
+      if (e.fine || e.hard || e.slope || e.slips?.size || e.alt?.some(Boolean) || e.support < 3) continue;
+      const pair = [pieces[e.a], pieces[e.b]];
+      if (pair.some(p => degree.get(p.id) !== 1 || p.members.length !== 1 || p.exact || p.control ||
+        manual.has(p.cameraId) || opts.pre?.[p.members[0].clip.id] || !trusted.has(p.id))) continue;
+      roughPairs.push([pair[0].members[0].clip.id, pair[1].members[0].clip.id]);
+    }
+  }
+  // Предварительное и итоговое уточнения часто проверяют одни и те же
+  // окна. Храним только измерения этой синхронизации, без решений по ним.
+  const fineCache: RefineInput['fineCache'] = secondCandidates.length && audio.sampleKey
+    ? { key: audio.sampleKey, peaks: new Map() } : undefined;
+  const refine = (logFn: Log, finalPass = false) => refineClips({
     cameras,
     coarse,
     corrections,
     feats: got,
     samples: (c, s, d, ch) => audio.samples(c, s, d, ch),
+    fineCache,
+    onFineProgress: (done, total) => opts.onPhase?.(finalPass ? 'refine' : 'baseline', done, total),
     isEnabled: opts.isEnabled,
     fixedClips,
     softClips,
     exactClips,
     log: logFn,
-    tick: withTick ? tick : undefined,
+    roughPairs: finalPass ? roughPairs : undefined,
+    spectral: audio.spectral,
+    shouldAbort: opts.shouldAbort,
+    tick: finalPass ? tick : undefined,
   });
   if (secondCandidates.length) {
-    for (const { p } of secondCandidates) {
-      placed.delete(p.id);
-      trusted.delete(p.id);
-    }
-    secondPlaced.clear();
     buildCorrections();
     const baselinePre = { ...corrections };
+    opts.onPhase?.('baseline');
     const baseline = await refine(() => {});
+    opts.onPhase?.('layout');
     const accepted: typeof secondCandidates = [];
     for (const cand of secondCandidates) {
       const { p, start } = cand;
@@ -1967,6 +2291,15 @@ export async function alignByAudio(cameras: Camera[], coarse: SyncResult, audio:
         q,
         h: headToHeadRefined(p, q, shift, baseline.corrections),
       }));
+      if (cand.recovery) {
+        const { a, b } = cand.recovery;
+        const h = headToHeadRefined(a, b, shift, baseline.corrections, cand.recovery.window);
+        if (h.winner !== 1) {
+          log(`короткая запись ${p.cameraId}#${p.id}: нет выигрыша после уточнения`);
+          continue;
+        }
+        headChecks.push({ q: b, h });
+      }
       if (DEBUG) for (const x of headChecks) log(`  проверка после независимого уточнения ${p.cameraId}#${p.id} против ${x.q.cameraId}#${x.q.id}: ${x.h.winner === 1 ? 'поправка' : x.h.winner === 2 ? 'исходное место' : 'не различить'}, t=${x.h.t.toFixed(1)}, явных ${x.h.clear1}:${x.h.clear2}`);
       if (!secondShiftConfirmed(shift, headChecks.map((x) => x.h))) {
         log(`    итог: поправка ${(start - p.prior).toFixed(3)} с отклонена после независимого уточнения — остаётся догадка по часам`);
@@ -1976,14 +2309,34 @@ export async function alignByAudio(cameras: Camera[], coarse: SyncResult, audio:
         log(`    итог: второй проход ${p.cameraId}#${p.id} совпал с независимой раскладкой — её опоры не меняются`);
         continue;
       }
+      if (cand.recovery) {
+        if (opts.shouldAbort?.()) return abortedResult();
+        const direct = !cand.recovery.wholeProposal && await confirmShortWave(cand.recovery, start, baseline.corrections, audio);
+        const bands = !direct && !cand.recovery.conflictingPeak && p.length < MIN_OVERLAP
+          && await confirmBands(cand.recovery, start, baseline.corrections, audio, opts.shouldAbort);
+        if (opts.shouldAbort?.()) return abortedResult();
+        if (!direct && !bands) {
+          log(`короткая запись ${p.cameraId}#${p.id}: волна не подтвердила оба участка`);
+          continue;
+        }
+        // В отпечатке начало опоры соответствует её положению до уточнения.
+        const offset = start - placed.get(cand.recovery.b.id)!;
+        const rival = hasShortRival(cand.recovery, offset, opts.shouldAbort);
+        if (opts.shouldAbort?.()) return abortedResult();
+        if (rival) {
+          log(`короткая запись ${p.cameraId}#${p.id}: нет однозначного пика по всей опоре`);
+          continue;
+        }
+        log(`короткая запись ${p.cameraId}#${p.id}: подтверждена волной${bands ? ' и частотными полосами' : ''}`);
+      }
       accepted.push(cand);
       log(`    итог: кусок встал по звуку, поправка ${(start - p.prior).toFixed(3)} с подтверждена после независимого уточнения`);
     }
     // Все решения выше приняты на одной независимой раскладке. Только теперь принятые куски становятся опорами.
     for (const cand of accepted) {
       placed.set(cand.p.id, cand.start);
-      secondPlaced.add(cand.p.id);
-      trusted.add(cand.p.id);
+      // Сдвиг отдельного короткого клипа не переносим на соседей.
+      if (!cand.recovery) trusted.add(cand.p.id);
       acceptedSecond.push(cand);
     }
   }
@@ -2010,6 +2363,7 @@ export async function alignByAudio(cameras: Camera[], coarse: SyncResult, audio:
     }));
   }
   // 6. Окончательное уточнение каждого клипа уже после отбора кандидатов второго прохода.
+  opts.onPhase?.('refine');
   const refined = await refine(log, true);
   // Камеры с экраном синхронизации, которые звук уточнил: насколько и в какую сторону — по клипам, где звук совпал.
   for (const cam of cameras) {
@@ -2079,7 +2433,6 @@ export async function alignByAudio(cameras: Camera[], coarse: SyncResult, audio:
   // Точки сверки для таймлинии: окна, где звук совпал (без искусственного лимита на камеру,
   // чтобы каждый совпавший клип и результат второго прохода / уточнения показывали прицел).
   const anchorsOf = new Map<string, AudioAnchor[]>();
-  const usedSet = new Set(used);
   const heard = new Set<string>(); // клипы, в которых звук совпал в принятой связи
   const pushAnchor = (a: AudioAnchor) => {
     const list = anchorsOf.get(a.cameraId) ?? [];
@@ -2188,6 +2541,189 @@ export async function alignByAudio(cameras: Camera[], coarse: SyncResult, audio:
     });
   }
 
+  const rechecksById: NonNullable<AudioSyncResult['rechecks']> = {};
+  const suggest = (target: ReviewClip, alternative: Proposal, local = false) => {
+    const ms = Math.round(Math.abs(alternative.shift) * 1000);
+    const example = target.clip.durationSec > 120 && alternative.wave?.length
+      ? alternative.wave.reduce((x, y) => x.confidence >= y.confidence ? x : y) : null;
+    const hint = example
+      ? `Общий звук найден около отметки ${formatDurationHuman(example.at)} от начала клипа. Перед сдвигом всего файла проверьте начало и конец.`
+      : local ? 'Опора из отдельной группы. Проверьте обе камеры по картинке.' : 'Проверьте по картинке.';
+    rechecksById[target.clip.id] = {
+      refId: alternative.ref.clip.id, start: target.start, refStart: alternative.ref.start,
+      shift: alternative.shift, original: corrections[target.clip.id] ?? null, applied: false, history: [],
+      wave: alternative.wave,
+      windows: alternative.votes.map(v => ({ at: v.at, lagMs: v.lag * 10, score: v.score, ratio: v.ratio })),
+    };
+    log(`${local ? 'Сверка по соседям с отдельной группой' : 'Повторная сверка'} ${target.clip.name}: ${alternative.shift.toFixed(3)} с относительно ${alternative.ref.clip.name}, позиция сохранена${alternative.wave ? `, подтверждений по волне: ${alternative.wave.length}` : ''}`);
+    issues.push(issue({
+      severity: 'warning', cameraId: target.cameraId, clipId: target.clip.id, recheckClipId: target.clip.id,
+      actions: [{ kind: 'show-clip', clipId: target.clip.id }],
+      title: `Проверьте ${target.clip.name} — расхождение ${ms} мс`,
+      details: `По звуку ${alternative.ref.clip.name} клип предлагается поставить на ${ms} мс ${alternative.shift > 0 ? 'позже' : 'раньше'}. ${hint}`,
+    }));
+  };
+  const apartClips = new Set(apart.flat().flatMap((n) => pieces[n].members.map((m) => m.clip.id)));
+  const localRefs = new Map<string, ReviewClip>();
+  const neighbours: ReviewClip[] = [];
+  // Дополнительная сверка не создаёт опор для соседей. Все предложения проверяем
+  // против одного снимка раскладки и применяем только после проверки конфликтов.
+  if (audio.spectral) {
+    const all: ReviewClip[] = [], targets: ReviewClip[] = [], refs: ReviewClip[] = [];
+    const rechecks: ReviewClip[] = [];
+    const manual = new Set(cameras.filter(c => c.manualShiftSec).map(c => c.id));
+    // Группа может не попасть в основную связную часть, хотя уточнение
+    // независимо измерило место одного из её клипов по звуку.
+    const measuredGroups = new Set(pieces.filter(p => p.members.length > 1 &&
+      p.members.some(m => refined.measured.has(m.clip.id))).map(p => p.id));
+    for (const p of pieces) for (const m of p.members) {
+      const id = m.clip.id;
+      const item: ReviewClip = { clip: m.clip, cameraId: p.cameraId, start: m.p.start + (corrections[id] ?? 0) };
+      all.push(item);
+      if (!opts.isEnabled(p.cameraId) || !p.feat || !hasAudio(m.clip) || disputedIds.has(id) || manual.has(p.cameraId)) continue;
+      // Звук внутри отдельной группы годится только для ручной проверки.
+      // Эти клипы не попадают в refs и не могут вызвать автосдвиг.
+      if (apartClips.has(id) && heard.has(id) && !p.recorder && !p.control && !guessedIds.has(id) &&
+          !opts.fixed?.has(p.cameraId) && !opts.controlClips?.has(id) && m.clip.captureFps === null) {
+        const source = got.get(id);
+        if (source) localRefs.set(id, { ...item, fingerprints: source.alt ? [source.feat, source.alt.feat] : [source.feat] });
+      }
+      if (trusted.has(p.id) && (heard.has(id) || refined.confirmed.has(id) || fixedClips.has(id))) {
+        const source = got.get(id);
+        if (source) item.fingerprints = source.alt ? [source.feat, source.alt.feat] : [source.feat];
+        refs.push(item);
+        if (!p.recorder && !p.exact && !p.control && !fixedClips.has(id) &&
+            !opts.fixed?.has(p.cameraId) && !opts.controlClips?.has(id) && m.clip.captureFps === null) {
+          rechecks.push(item);
+        }
+      } else if (p.members.length === 1 && !p.recorder && !p.exact && !p.control && p.trust === 'clock' &&
+          !placed.has(p.id) && !refined.measured.has(id) && !heard.has(id) && !fixedClips.has(id) &&
+          !opts.fixed?.has(p.cameraId) && !opts.controlClips?.has(id) && corrections[id] !== undefined) {
+        // Укороченные окна пока дают только предложение. Автоматический
+        // сдвиг требует четырёх полных окон, как и раньше.
+        if (m.clip.durationSec < FULL_REVIEW_SECONDS) rechecks.push(item);
+        else {
+          targets.push(item);
+          if (m.clip.durationSec <= 120) neighbours.push(item);
+        }
+      } else if (p.members.length > 1 && p.trust === 'clock' && (trusted.has(p.id) || measuredGroups.has(p.id)) &&
+          !p.recorder && !p.control && !fixedClips.has(id) && !heard.has(id) &&
+          !refined.measured.has(id) && !opts.fixed?.has(p.cameraId) && !opts.controlClips?.has(id) &&
+          corrections[id] !== undefined) {
+        // Камера привязана по соседям. Общий тайм-код группы не разрываем автоматически.
+        rechecks.push({ ...item, inherited: true });
+      }
+    }
+    // Первая связь камеры с одиночным коротким клипом. Опоры уже стоят,
+    // поэтому этот проход не меняет ни их положения, ни соседние записи.
+    const single = new Set(cameras.filter(c => c.clips.length === 1).map(c => c.id));
+    const eligible = live.filter(p => single.has(p.cameraId) && p.members.length === 1 &&
+      opts.isEnabled(p.cameraId) && !manual.has(p.cameraId) && p.trust !== 'anchor' && !p.control && !p.exact &&
+      p.members[0].clip.captureFps === null && !fixedClips.has(p.members[0].clip.id) &&
+      !opts.fixed?.has(p.cameraId) && opts.pre?.[p.members[0].clip.id] === undefined &&
+      !opts.controlClips?.has(p.members[0].clip.id) && !disputedIds.has(p.members[0].clip.id));
+
+    if (eligible.length === 2 && cameras.length === 2 && eligible.every(p =>
+      p.length >= MIN_OVERLAP && p.length <= 30 && heard.has(p.members[0].clip.id))) {
+      const [a, b] = eligible;
+      const start = (p: Piece) => p.members[0].p.start + (corrections[p.members[0].clip.id] ?? 0);
+      if (a.feat && b.feat && competingEdge(a.feat, b.feat, start(b) - start(a))) {
+        for (const p of eligible) refined.rough.add(p.members[0].clip.id);
+        log('Найдено другое совпадение на краю записи. Позиции сохранены, проверьте стык.');
+      }
+    }
+    const free = eligible.filter(p => p.length >= 4 &&
+      !placed.has(p.id) && !ambiguousOf.has(p.id) && !refined.measured.has(p.members[0].clip.id) &&
+      !heard.has(p.members[0].clip.id) && !guessedIds.has(p.members[0].clip.id));
+    // Дополнительная привязка касается только двух свободных одиночных
+    // клипов. Более длинная запись остаётся на месте.
+    const pair = free.length === 2 && cameras.length === 2 && !edges.length &&
+      free.every(p => p.length <= 120) ? free.slice().sort((a, b) => a.length - b.length || a.cameraId.localeCompare(b.cameraId)) : [];
+    const boundary = pair.length === 2 && pair[1].length >= MIN_OVERLAP && pair[0].length <= 30;
+    // Две уже согласованные опоры и ровно одна свободная камера.
+    // Новая связь не участвует в дальнейшем распространении поправок.
+    const groupBases = eligible.filter(p => p.length >= MIN_OVERLAP && p.length <= 120 &&
+      trusted.has(p.id) && placed.has(p.id) && heard.has(p.members[0].clip.id));
+    const third = cameras.length === 3 && free.length === 1 && free[0].length >= 4 &&
+      free[0].length <= 30 && groupBases.length === 2;
+    const missing = third ? free : boundary ? [pair[0]] : free.filter(p => p.length < MIN_OVERLAP);
+    const proposals: Proposal[] = [];
+    const abort = () => opts.shouldAbort?.() ?? false;
+    tick(Math.max(0, clipsToRead.length - targets.length - rechecks.length - missing.length));
+    const spectralTotal = targets.length + rechecks.length + missing.length;
+    let spectralDone = 0;
+    opts.onPhase?.('spectral', 0, spectralTotal);
+    // Уже принятые позиции только проверяем. Не меняем ни опоры, ни поправки.
+    for (const target of rechecks) {
+      if (abort()) return abortedResult();
+      const alternative = await reviewClip(target, refs, audio.spectral, abort);
+      opts.onPhase?.('spectral', ++spectralDone, spectralTotal);
+      tick();
+      if (!alternative) continue;
+      suggest(target, alternative);
+    }
+    for (const target of targets) {
+      if (abort()) return abortedResult();
+      const proposal = await reviewClip(target, refs, audio.spectral, abort);
+      opts.onPhase?.('spectral', ++spectralDone, spectralTotal);
+      tick();
+      if (proposal) proposals.push(proposal);
+    }
+    if (abort()) return abortedResult();
+    log(`Спектральная сверка: кандидатов ${targets.length}, опор ${refs.length}, предложений ${proposals.length}`);
+    for (const p of proposals) {
+      if (conflicts(p, all, proposals)) continue;
+      const { target, ref, shift, votes } = p;
+      const id = target.clip.id;
+      corrections[id] += shift;
+      heard.add(id);
+      // Сходство микрофонов не гарантирует кадровой точности. Оставляем пометку проверки.
+      refined.rough.add(id);
+      log(`Спектральная сверка ${target.clip.name}: ${shift.toFixed(3)} с, окон ${votes.length}, опора ${ref.clip.name}`);
+      for (const v of votes) pushAnchor({
+        cameraId: target.cameraId, clipId: id, refCameraId: ref.cameraId, refClipId: ref.clip.id,
+        at: target.start + shift + v.at, correction: corrections[id], score: v.score,
+        ratio: v.ratio, accepted: true, role: 'confirm', fine: false, fineConfidence: 0,
+      });
+    }
+    if (missing.length) {
+      const long = eligible.filter(p => p.length >= MIN_OVERLAP);
+      const initial = boundary || !edges.length && long.length === 1 && live.filter(p => p.length >= MIN_OVERLAP).length === 1;
+      const bases = third ? groupBases : boundary ? [pair[1]] : initial ? long : long.filter(p => trusted.has(p.id) && placed.has(p.id) &&
+        heard.has(p.members[0].clip.id));
+      const source = (p: Piece) => {
+        const { clip, p: position } = p.members[0];
+        return { piece: p, clip, start: position.start + (corrections[clip.id] ?? 0), channel: p.channel.get(clip.id) ?? 0 };
+      };
+      const links = await firstLinks(missing.map(source), bases.map(source), audio.spectral, abort, boundary, third);
+      if (abort()) return abortedResult();
+      for (const link of links) {
+        const target = link.target.piece;
+        const ref = link.ref.piece;
+        const id = link.target.clip.id, refId = link.ref.clip.id;
+        const correction = link.start - target.members[0].p.start;
+        corrections[id] = correction;
+        pieceCorr.set(target.id, correction);
+        placed.set(target.id, target.prior + correction);
+        if (initial) {
+          pieceCorr.set(ref.id, corrections[refId] ?? 0);
+          placed.set(ref.id, ref.prior + (corrections[refId] ?? 0));
+        }
+        heard.add(id);
+        heard.add(refId);
+        refined.rough.add(id);
+        log(`Первая связь по пикам ${link.target.clip.name} — ${link.ref.clip.name}: ${(link.start - link.ref.start).toFixed(3)} с, окон по волне ${link.hits.length}`);
+        for (const h of link.hits) {
+          const point = { at: link.start + h.at, score: h.score, ratio: link.ratio, accepted: true, role: 'confirm' as const, fine: true, fineConfidence: h.score, drift: target.recorder || ref.recorder };
+          pushAnchor({ ...point, cameraId: target.cameraId, clipId: id, refCameraId: ref.cameraId, refClipId: refId, correction });
+          pushAnchor({ ...point, cameraId: ref.cameraId, clipId: refId, refCameraId: target.cameraId, refClipId: id, correction: corrections[refId] ?? 0 });
+        }
+      }
+      tick(missing.length);
+      opts.onPhase?.('spectral', spectralTotal, spectralTotal);
+    }
+  }
+
   // Итог по камерам.
   const results: AudioCameraResult[] = cameras.map((cam) => {
     const own = pieces.filter((p) => p.cameraId === cam.id);
@@ -2196,7 +2732,10 @@ export async function alignByAudio(cameras: Camera[], coarse: SyncResult, audio:
     if (!own.length || !own.some((p) => p.members.some((m) => hasAudio(m.clip)))) return { ...base, status: cam.clips.length ? 'no-audio' as const : 'no-overlap' as const, model: null, correction: null };
     if (!opts.isEnabled(cam.id)) return { ...base, status: 'disabled' as const, model: null, correction: null };
     const withSound = own.filter((p) => p.feat);
-    if (!withSound.length) return { ...base, status: 'silent' as const, model: null, correction: null };
+    if (!withSound.length) {
+      const failed = cam.clips.some((c) => unreadable.has(c.id));
+      return { ...base, status: failed ? 'unreadable' as const : 'silent' as const, model: null, correction: null };
+    }
     const solved = own.filter((p) => pieceCorr.has(p.id));
     const model = own[0].clockOnly || own.length > 1 && own.every((p) => p.recorder) ? 'per-clip' as const : own.length > 1 ? 'per-anchor' as const : 'single' as const;
     if (own.every((p) => p.trust === 'anchor')) return { ...base, status: 'reference' as const, model: null, correction: null };
@@ -2224,7 +2763,21 @@ export async function alignByAudio(cameras: Camera[], coarse: SyncResult, audio:
     const own = pieces.filter((p) => p.cameraId === cam.id);
     const actions: IssueAction[] = own[0]?.members[0] ? [{ kind: 'show-clip', clipId: own[0].members[0].clip.id }] : [];
     const confirmed = r.anchors.filter((a) => a.role === 'confirm').length;
+    const failed = cam.clips.filter((c) => unreadable.has(c.id));
+    if (failed.length) {
+      const names = failed.slice(0, 3).map((c) => c.name).join(', ');
+      log(`Не удалось прочитать звук у ${cam.name}: ${failed.map((c) => c.name).join(', ')}`);
+      issues.push(issue({
+        severity: 'warning',
+        cameraId: cam.id,
+        title: `«${cam.name}»: не удалось прочитать звук (${failed.length})`,
+        details: `${names}${failed.length > 3 ? '…' : ''}. Проверьте доступность файлов и воспроизведение звука. После этого повторите синхронизацию.`,
+        actions: [{ kind: 'show-clip', clipId: failed[0].id }],
+      }));
+    }
     // Часы камер обычно расходятся на секунды — предупреждаем, когда камера ушла заметно, от 10 с.
+    // Дату файла при копировании меняет и компьютер. О надёжности такого времени сообщаем отдельно.
+    if (own.some(p => p.members.some(m => m.clip.clock?.source === 'file')) && (r.status === 'applied' || r.status === 'confirmed')) continue;
     if (r.status === 'applied' && r.correction !== null && Math.abs(r.correction) > 10 && !own.some((p) => p.trust === 'none')) {
       const tz = Math.abs(Math.abs(r.correction) / 3600 - Math.round(Math.abs(r.correction) / 3600)) < 0.25 && Math.abs(r.correction) > 1800;
       issues.push(issue({
@@ -2249,7 +2802,7 @@ export async function alignByAudio(cameras: Camera[], coarse: SyncResult, audio:
         severity: 'info',
         cameraId: cam.id,
         title: `Часы «${cam.name}» ${r.correction > 0 ? 'отстают' : 'спешат'} на ${formatDurationHuman(Math.abs(r.correction))} относительно остальных камер`,
-        details: `По звуку «${cam.name}» поставлена точно. ${evidence(confirmed)} Расхождение — в часах самого устройства. Перед съёмкой выставляйте время на всех камерах и рекордерах по одним часам.`,
+        details: `Положение выбрано по звуку. ${evidence(confirmed)} Перед съёмкой сверяйте часы камер и рекордеров.`,
         actions,
       }));
     } else if (r.status === 'no-match') {
@@ -2324,14 +2877,13 @@ export async function alignByAudio(cameras: Camera[], coarse: SyncResult, audio:
   // Только у устройства, чьё место звук подтвердил по другим клипам: его часы проверены. Камера с часами на минуты
   // мимо по своим часам тоже выглядит одинокой — у неё это «звук не нашёл место», а не «не с чем сверить».
   const spanOf = (m: Member) => ({ s: m.p.start + (corrections[m.clip.id] ?? 0), e: m.p.end + (corrections[m.clip.id] ?? 0) });
-  const sounding = pieces.flatMap((p) => p.members.filter((m) => hasAudio(m.clip)).map((m) => ({ cam: p.cameraId, ...spanOf(m) })));
+  const sounding = pieces.flatMap((p) => p.members.filter((m) => hasAudio(m.clip)).map((m) => ({ id: m.clip.id, cam: p.cameraId, ...spanOf(m) })));
   const margin = Math.max(ALONE_MARGIN, opts.searchSec);
   const isAlone = (cameraId: string, m: Member) => {
     const { s, e } = spanOf(m);
     return !sounding.some((x) => x.cam !== cameraId && x.s < e + margin && x.e > s - margin);
   };
   const alone: string[] = [];
-  const apartClips = new Set(apart.flat().flatMap((n) => pieces[n].members.map((m) => m.clip.id)));
   // Звук не связал ни одной пары: время задаёт устройство главной группы, сравнивать его не с чем — его не помечаем.
   const lonely = (ordered[0]?.length ?? 0) <= 1;
   const mainCams = new Set((ordered[0] ?? []).map((n) => pieces[n].cameraId));
@@ -2352,15 +2904,100 @@ export async function alignByAudio(cameras: Camera[], coarse: SyncResult, audio:
           alone.push(id);
           continue;
         }
-        if ((!hasAudio(m.clip) || r.status === 'silent' || r.status === 'no-audio') && !own) unsure[id] = 'no-sound';
+        if ((!hasAudio(m.clip) || unreadable.has(id) || r.status === 'silent' || r.status === 'no-audio') && !own) unsure[id] = 'no-sound';
         else if (apartClips.has(id)) unsure[id] = 'apart';
         else if (!found || ((guessedIds.has(id) || disputedIds.has(id)) && !own)) unsure[id] = 'not-found';
         else if (!own) unsure[id] = 'neighbours';
-        else if ((refined.accuracy[id] ?? 0) > FRAME_LIMIT) unsure[id] = 'rough';
+        else if (refined.rough.has(id)) unsure[id] = 'rough';
       }
     }
   }
+  // Только одиночные клипы, у которых по итогам всех проходов осталась
+  // привязка по соседям. Никаких изменений corrections, heard или unsure.
+  if (audio.spectral && localRefs.size) {
+    const abort = () => opts.shouldAbort?.() ?? false;
+    for (const target of neighbours) {
+      if (abort()) return abortedResult();
+      if (unsure[target.clip.id] !== 'neighbours') continue;
+      const end = target.start + target.clip.durationSec;
+      const overlaps = sounding.filter(x => x.cam !== target.cameraId && x.s < end && x.e > target.start);
+      if (overlaps.length !== 1) continue;
+      const ref = localRefs.get(overlaps[0].id);
+      if (!ref || unsure[ref.clip.id] !== 'apart') continue;
+      const alternative = await reviewClip({ ...target, inherited: true }, [ref], audio.spectral, abort);
+      if (abort()) return abortedResult();
+      if (!alternative?.wave) continue;
+      const at = target.start + alternative.shift;
+      if (pieces.some(p => p.cameraId === target.cameraId && p.members.some(m => {
+        if (m.clip.id === target.clip.id) return false;
+        const span = spanOf(m);
+        return Math.min(at + target.clip.durationSec, span.e) - Math.max(at, span.s) > .001;
+      }))) continue;
+      suggest(target, alternative, true);
+    }
+  }
+  // В длинной записи общий звук может появиться только на несколько секунд.
+  // Проверяем окончательную раскладку. На основании части записи предлагаем
+  // сдвиг одного файла, не меняя группу, опоры и экспорт автоматически.
+  if (audio.spectral) {
+    const abort = () => opts.shouldAbort?.() ?? false;
+    const manual = new Set(cameras.filter(c => c.manualShiftSec).map(c => c.id));
+    const all: ReviewClip[] = [], targets: LongSource[] = [], bases: LongSource[] = [];
+    const provisional = new Map<string, AudioCameraResult>();
+    for (const p of pieces) for (const m of p.members) {
+      const id = m.clip.id, source = got.get(id);
+      const item = { clip: m.clip, cameraId: p.cameraId, start: spanOf(m).s };
+      if (!source || !hasAudio(m.clip) || !opts.isEnabled(p.cameraId) || manual.has(p.cameraId) ||
+          disputedIds.has(id) || apartClips.has(id) || m.clip.captureFps !== null || rechecksById[id]) {
+        all.push(item);
+        continue;
+      }
+      const entry = { ...item, audio: source };
+      all.push(entry);
+      if (!unsure[id] && trusted.has(p.id) && (heard.has(id) || refined.confirmed.has(id))) {
+        bases.push(entry);
+      } else if (m.clip.durationSec > 120 && (unsure[id] === 'not-found' || unsure[id] === 'neighbours') &&
+          !p.control && !p.exact && p.trust !== 'anchor' && !fixedClips.has(id) &&
+          !opts.fixed?.has(p.cameraId) && !opts.controlClips?.has(id) && opts.pre?.[id] === undefined) {
+        targets.push(entry);
+        // Уточнение могло измерить и применить поправку, даже если исходный
+        // поиск не связал камеру. Проверяем только такой одиночный клип.
+        // Сдвиги свыше 1,5 с требуют отдельного сообщения о часах камеры.
+        const result = results.find(r => r.cameraId === p.cameraId);
+        if (result?.status === 'no-overlap' && p.trust === 'clock' && refined.confirmed.has(id) &&
+            !refined.rough.has(id) && Math.abs(corrections[id]) <= 1.5 && !ambiguousOf.has(p.id) &&
+            !guessedIds.has(id) && cameras.find(c => c.id === p.cameraId)?.clips.length === 1) {
+          provisional.set(id, result);
+        }
+      }
+    }
+    const proposals: Proposal[] = [];
+    if (targets.length) opts.onPhase?.('long', 0, targets.length);
+    for (const [i, target] of targets.entries()) {
+      if (abort()) return abortedResult();
+      const id = target.clip.id, result = provisional.get(id);
+      const p = await reviewLong(target, bases, audio, abort, log, !!result);
+      opts.onPhase?.('long', i + 1, targets.length);
+      if (!p) continue;
+      if (p.shift !== 0) proposals.push(p);
+      else if (result) {
+        result.status = Math.abs(corrections[id]) > .04 ? 'applied' : 'confirmed';
+        result.model = 'single';
+        result.correction = corrections[id];
+        delete unsure[id];
+        log(`Подтверждена поправка ${target.clip.name} по началу, середине и концу без изменения позиции`);
+      }
+    }
+    if (abort()) return abortedResult();
+    for (const p of proposals) {
+      if (conflicts(p, all, proposals)) log(`Частотная сверка ${p.target.clip.name}: сдвиг пересекает соседнюю запись`);
+      else suggest(p.target, p);
+    }
+  }
+
+  for (const id of Object.keys(rechecksById)) unsure[id] ??= 'rough';
+  opts.onPhase?.('finish');
   opts.onProgress?.(done + left, done + left);
   for (const r of results) r.accuracySec = refined.deviceAccuracy.get(r.cameraId) ?? null;
-  return { cameras: results, corrections, issues, log: lines, drift: refined.drift, accuracy: refined.accuracy, unsure, alone };
+  return { cameras: results, corrections, issues, log: lines, ...(channelPairs.length ? { channelPairs } : {}), drift: refined.drift, ...(refined.clockLinks?.length ? { clockLinks: refined.clockLinks } : {}), accuracy: refined.accuracy, unsure, alone, rechecks: rechecksById };
 }

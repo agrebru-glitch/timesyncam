@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { runSync } from '../src/core/sync.ts';
 import { buildFcpxml } from '../src/core/fcpxml.ts';
-import { timelineOrigin } from '../src/core/fcp7.ts';
+import { buildFcp7Xml, timelineOrigin, TIMELINE_PRESETS } from '../src/core/fcp7.ts';
 import type { Camera, SyncResult } from '../src/core/types.ts';
 import { camera, clip, T16 } from './fixtures.ts';
 
@@ -18,6 +18,53 @@ const originOf = (cams: Camera[], r: SyncResult, fps: number) => {
   const video = new Set(cams.flatMap((c) => c.clips.filter((k) => k.hasVideo).map((k) => k.id)));
   return timelineOrigin(r.placements.map((p) => ({ start: p.start, weight: p.end - p.start, exact: !video.has(p.clipId) })), fps);
 };
+
+test('FCPXML для Resolve сохраняет первый кадр и тайм-код камеры при всех сочетаниях FPS', () => {
+  for (const { rate } of TIMELINE_PRESETS) {
+    const nominal = Math.round(rate.num / rate.den);
+    const seconds = (5025 * nominal + 7) * rate.den / rate.num;
+    const durationSec = 235 * rate.den / rate.num;
+    const shot = clip({ start: T16, rate, frames: 235, durationSec, recordedSec: durationSec,
+      tc: { text: '01:23:45:07', seconds, countRate: nominal, drop: false, source: 'container' } });
+    const cameras = [camera('Камера', [shot])];
+    const result = runSync(cameras);
+    for (const { rate: seq } of TIMELINE_PRESETS) {
+      const xml = buildFcpxml(cameras, result, { name: 'FPS', rate: seq, width: 1280, height: 720 });
+      const local = rate.num / rate.den === seq.num / seq.den ? seconds : 0;
+      const parts = [...xml.matchAll(/(<clip [^>]+>)(<(?:video|audio) [^>]+>)/g)];
+      assert.equal(parts.length, 2);
+      for (const [, body, source] of parts) {
+        assert.equal(sec(get(body, 'start')), local);
+        assert.equal(sec(get(source, 'offset')), local);
+        assert.equal(sec(get(source, 'start')), seconds);
+        assert.equal(get(source, 'duration'), get(body, 'duration'));
+      }
+      assert.equal(get(parts[0][1], 'offset'), '0s');
+      assert.equal(sec(get(parts[0][1], 'duration')), Math.floor(235 * rate.den * seq.num / (rate.num * seq.den)) * seq.den / seq.num);
+      assert.equal(sec(get(parts[1][1], 'offset')), local);
+      assert.equal(sec(get(xml.match(/<asset [^>]+>/)![0], 'start')), seconds);
+      const spine = xml.split('<spine>')[1].split('</spine>')[0];
+      assert.deepEqual([...spine.matchAll(/<keyword [^>]+>/g)].map(m => sec(get(m[0], 'start'))), [local, local]);
+    }
+  }
+});
+
+test('При разных FPS вторая камера, её звук и рекордер остаются на своих местах внутри V1', () => {
+  const tc = { text: '22:27:26:04', seconds: 80846.16, countRate: 25, drop: false, source: 'container' as const };
+  const a = clip({ start: T16, tc });
+  const b = clip({ start: T16 + 2, tc });
+  const mic = clip({ start: T16 + 3, hasVideo: false, rate: null, frames: null });
+  const cameras = [camera('A', [a]), camera('B', [b]), camera('Микрофон', [mic])];
+  const sync = runSync(cameras);
+  const start = new Map([[a.id, T16], [b.id, T16 + 2], [mic.id, T16 + 3]]);
+  const placements = sync.placements.map(p => ({ ...p, start: start.get(p.clipId)!, end: start.get(p.clipId)! + 10 }));
+  const xml = buildFcpxml(cameras, { ...sync, placements }, {
+    name: 'FPS', rate: { num: 24, den: 1 }, width: 1280, height: 720, materialOrder: false, origin: T16,
+  });
+  const spine = xml.split('<spine>')[1].split('</spine>')[0];
+  assert.deepEqual(attr(spine, 'clip', b.name).map(el => get(el, 'offset')), ['2s', '2s']);
+  assert.equal(get(attr(spine, 'asset-clip', mic.name)[0], 'offset'), '3s');
+});
 
 function scene() {
   const video = clip({ start: T16 + 181, tcSeconds: 0 });
@@ -49,14 +96,74 @@ test('FCPXML: звук рекордера встаёт на таймлинию �
   assert.equal(get(clipEl, 'lane'), '-2');
   const offset = sec(get(clipEl, 'offset'));
   assert.ok(Number.isInteger(Math.round(offset * 25 * 1e6) / 1e6), 'клип стоит на кадре таймлинии');
-  const trim = sec(get(clipEl, 'start')) - sec(get(assetEl, 'start'));
+  // 55000,5 с — ровно между кадрами 1375012 и 1375013. Resolve берёт
+  // первый из них за начало файла, даже если в описании точное время BWF.
+  const trim = sec(get(clipEl, 'start')) - 1375012 / 25;
   assert.ok(trim >= 0 && trim < 1 / 25, `срез ${trim}`);
   // Нулевой сэмпл файла на таймлинии — там, где его нашла синхронизация.
   const zero = offset - trim;
   const expected = fromStart(r.placements.find((p) => p.clipId === wav.id)!.start);
   assert.ok(Math.abs(zero - expected) <= 0.5 / 48000 + 1e-9, `ошибка ${((zero - expected) * 1e6).toFixed(1)} мкс`);
-  // Начало файла — по BWF, в сэмплах.
   assert.equal(sec(get(assetEl, 'start')), 55000.5);
+});
+
+test('Resolve XML и FCPXML: BWF считается в реальных кадрах, срез остаётся с точностью до отсчёта', () => {
+  for (const [num, den, clock, frame] of [
+    [24000, 1001, 71025, 1702897],
+    [24000, 1001, 70122, 1681247],
+    [30000, 1001, 3603.6, 108000],
+    [60000, 1001, 3603.6, 216000],
+    [25, 1, 300.013, 7500],
+    [25, 1, 300.031, 7501],
+    [25, 1, 86399.996, 2160000],
+    [24, 1, 0, 0],
+  ]) {
+    const { cams, r, wav } = scene();
+    wav.tc!.seconds = clock;
+    const opts = { name: 'BWF', rate: { num, den }, width: 1920, height: 1080, audioOrder: 'video' as const };
+    const xml = buildFcp7Xml(cams, r, opts);
+    const file = xml.match(/<file id="[^"]+"><name>ZOOM0001\.WAV<\/name>[\s\S]*?<\/file>/)![0];
+    assert.ok(file.includes(`<frame>${frame}</frame>`), `${clock} при ${num}/${den}`);
+    if (clock === 71025) assert.match(file, /<string>19:42:34:01<\/string>/);
+    if (clock === 86399.996) assert.match(file, /<string>24:00:00:00<\/string>/);
+    const fcpxml = buildFcpxml(cams, r, opts);
+    const [asset] = attr(fcpxml, 'asset', wav.name);
+    const [item, browser] = attr(fcpxml, 'asset-clip', wav.name);
+    const zero = frame * den / num;
+    assert.equal(sec(get(asset, 'start')), zero);
+    assert.equal(sec(get(browser, 'start')), zero);
+    const actual = sec(get(item, 'offset')) - (sec(get(item, 'start')) - zero);
+    const expected = r.placements.find(p => p.clipId === wav.id)!.start - originOf(cams, r, num / den);
+    assert.ok(Math.abs(actual - expected) <= 0.5 / 48000 + 1e-9);
+  }
+});
+
+test('Отсчёт до, на и после половины кадра BWF при 44,1 и 48 кГц', () => {
+  for (const sr of [44100, 48000]) {
+    const { cams, r, wav } = scene();
+    wav.audioSampleRate = sr;
+    for (const delta of [-1, 0, 1]) {
+      wav.tc!.seconds = (sr * 0.06 + delta) / sr;
+      const opts = { name: 'BWF', rate: { num: 25, den: 1 }, width: 1920, height: 1080, audioOrder: 'video' as const };
+      const frame = delta > 0 ? 2 : 1;
+      const xml = buildFcp7Xml(cams, r, opts);
+      const file = xml.match(/<file id="[^"]+"><name>ZOOM0001\.WAV<\/name>[\s\S]*?<\/file>/)![0];
+      assert.ok(file.includes(`<frame>${frame}</frame>`));
+      const fcpxml = buildFcpxml(cams, r, opts);
+      const [asset] = attr(fcpxml, 'asset', wav.name);
+      const [item] = attr(fcpxml, 'asset-clip', wav.name);
+      assert.equal(sec(get(asset, 'start')), delta === 0 ? 0.06 : frame / 25);
+      const start = sec(get(item, 'offset')) - (sec(get(item, 'start')) - frame / 25);
+      assert.ok(Math.abs(start - (r.start - originOf(cams, r, 25))) <= 0.5 / sr + 1e-9);
+    }
+  }
+});
+
+test('Начало BWF в XML для Premiere сохраняет прежнюю шкалу времени', () => {
+  const { cams, r, wav } = scene();
+  wav.tc!.seconds = 71025;
+  const xml = buildFcp7Xml(cams, r, { name: 'Premiere', rate: { num: 24000, den: 1001 }, width: 1920, height: 1080 });
+  assert.match(xml, /<string>19:43:45:00<\/string><frame>1704600<\/frame>/);
 });
 
 test('FCPXML: видео на кадре, таймлиния с 00:00:00:00 и первым клипом в начале, путь с кириллицей', () => {
@@ -159,4 +266,27 @@ test('Клипы дорожки, наползающие на ход часов: 
   const start2 = r.placements.find((p) => p.clipId === files[1].id)!.start - r.start;
   assert.ok(Math.abs(sec(get(second, 'offset')) - start2) < 1 / 25, `второй сдвинут: ${sec(get(second, 'offset'))} вместо ${start2}`);
   assert.ok(sec(get(first, 'offset')) + sec(get(first, 'duration')) <= sec(get(second, 'offset')) + 1e-9, 'клипы накладываются');
+});
+
+test('Сдвиг на половину кадра не меняет сетку остальных клипов с целыми кадрами', () => {
+  for (const fps of [25, 50, 30]) {
+    const items = [[0, 200], [20 + .5 / fps, 60], [40, 12], [100, 20], [120.2, 15]]
+      .map(([t, weight], i) => ({ start: T16 + t, weight, exact: false, shift: i === 1 ? .5 / fps : 0 }));
+    const origin = timelineOrigin(items, fps);
+    for (const i of [0,2,3,4]) {
+      assert.equal(Math.round((items[i].start - origin) * fps), Math.round((items[i].start - T16) * fps));
+    }
+  }
+});
+
+test('Две ручные поправки сохраняют сетку остальных клипов при разных FPS', () => {
+  for (const fps of [24, 25, 30, 50, 30000/1001]) {
+    const base = [0, 20.013, 40.017, 100.005, 120.2]
+      .map((t, i) => ({ start: T16 + t, weight: 20 + i, exact: i === 3 }));
+    const original = timelineOrigin(base, fps);
+    for (const shifts of [[0, .5, 0, 0, 0], [0, .5, 0, 0, -.425], [0, 0, 0, 0, -.425]]) {
+      const updated = base.map((v, i) => ({ ...v, start: v.start + shifts[i], shift: shifts[i] }));
+      assert.equal(timelineOrigin(updated, fps), original);
+    }
+  }
 });

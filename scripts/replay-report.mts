@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { runSync } from '../src/core/sync.ts';
 import { heardCameras } from '../src/core/audioSync.ts';
 import { alignByAudio } from '../src/core/align.ts';
-import { audioFeatures, audioSamples, audioWholeFeatures } from '../src/main/audio.ts';
+import { spectralSamples, audioFeatures, audioSamples, audioWholeFeatures } from '../src/main/audio.ts';
 // Звук клипа в отчёте — Opus, вынутый из файла: его время начинается с первого сэмпла звука.
 const reportTiming = (c: { audioStartSec?: number }) => ({ start: c.audioStartSec ?? 0, copy: true });
 import type { Camera, ClipMeta } from '../src/core/types.ts';
@@ -46,11 +46,12 @@ if (r.syncMode === 'control' && r.control && !process.argv.includes('--no-contro
   console.log(`контрольные кадры: камер ${Object.keys(r.control).length}, опорных ${fixed.size}`);
 }
 const audio = await alignByAudio(cameras, coarse, {
+  spectral: (c, s, d, stereo) => spectralSamples(c.path, s, d, reportTiming(c), stereo),
   features: (c, s, d) => audioFeatures(c.path, s, d, reportTiming(c)),
   samples: (c, s, d, ch) => audioSamples(c.path, s, d, ch, reportTiming(c)),
   whole: (c) => audioWholeFeatures(c.path, c.durationSec, reportTiming(c)),
 }, { searchSec: 30, maxAnchors: 8, isEnabled: (id) => cameras.find((c) => c.id === id)?.audioAssist ?? true, pre, fixed, controlClips });
-const now = runSync(cameras, audio.corrections, new Set([...heardCameras(audio), ...fixed]));
+const now = runSync(cameras, audio.corrections, new Set([...heardCameras(audio), ...fixed]), audio.channelPairs);
 
 for (const line of audio.log ?? []) console.log(line);
 console.log('--- клипы: у тестера → сейчас (секунды от начала съёмки)');
@@ -86,3 +87,7 @@ if (jsonAt > 0) {
   }
   writeFileSync(process.argv[jsonAt + 1], JSON.stringify(at));
 }
+
+// Стабильные идентификаторы для сравнения версий даже при одинаковых именах файлов на картах.
+const snapshot = process.argv.indexOf('--snapshot');
+if (snapshot >= 0) writeFileSync(process.argv[snapshot + 1], JSON.stringify({ placements: now.placements }));

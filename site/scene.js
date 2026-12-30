@@ -55,7 +55,7 @@ const translations={
  'section:nth-of-type(3) p':'Экспортируйте таймлайн в FCPXML для DaVinci Resolve или в XML для Premiere Pro.',
  '.steps':'Импорт <span>→</span> Синхронизация <span>→</span> Экспорт',
  '.end h2':'Меньше рутины.<br>Больше творчества<span>.</span>',
- '.version':'v0.5.6 · Все версии ↗'
+ '.version':'v0.5.7 · Все версии ↗'
 }
 const english=Object.fromEntries(Object.keys(translations).map(k=>[k,$(k).innerHTML]))
 let ru=false

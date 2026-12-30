@@ -1,9 +1,18 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron';
+import type { Medium } from '../core/readQueue.ts';
+import type { SyncProgress } from '../core/audioSync.ts';
+
+const previewMedia = new Map<string, Medium>();
 
 const api = {
   pickFolders: (): Promise<string[] | null> => ipcRenderer.invoke('dialog:pick-folder'),
   pickFiles: (): Promise<string[] | null> => ipcRenderer.invoke('dialog:pick-files'),
-  scanPaths: (scanId: string, paths: string[]) => ipcRenderer.invoke('scan:paths', scanId, paths),
+  scanPaths: async (scanId: string, paths: string[]) => {
+    const { media, ...result } = await ipcRenderer.invoke('scan:paths', scanId, paths);
+    for (const [path, medium] of media) previewMedia.set(path, medium);
+    return result;
+  },
+  medium: (path: string) => previewMedia.get(path),
   trackFolders: (paths: string[]): Promise<{ folder: string; files: string[] }[]> => ipcRenderer.invoke('scan:track-folders', paths),
   onScanProgress: (cb: (p: { scanId: string; done: number; total: number }) => void) => {
     const listener = (_e: unknown, p: { scanId: string; done: number; total: number }) => cb(p);
@@ -13,12 +22,18 @@ const api = {
   onAutoload: (cb: (p: { folders: string[]; sync: boolean; tab?: string; at?: string; menu?: boolean; order?: boolean; view?: string; control?: string; mode?: string; qr?: boolean; preview?: string }) => void) => {
     ipcRenderer.on('app:autoload', (_e, p) => cb(p));
   },
+  videoPart: (request: import('../core/preview.ts').VideoRequest) => ipcRenderer.invoke('video:part', request),
+  cancelVideo: (id: string) => ipcRenderer.send('video:cancel', id),
   grabFrame: (path: string, seconds: number): Promise<string | null> => ipcRenderer.invoke('media:grab', path, seconds),
   syncAudio: (job: unknown) => ipcRenderer.invoke('sync:audio', job),
   cancelSync: () => ipcRenderer.invoke('sync:cancel'),
-  clearProject: () => ipcRenderer.invoke('app:clear'),
-  onSyncProgress: (cb: (p: { done: number; total: number }) => void) => {
-    const listener = (_e: unknown, p: { done: number; total: number }) => cb(p);
+  pauseSync: (paused: boolean) => ipcRenderer.invoke('sync:pause', paused),
+  clearProject: () => {
+    previewMedia.clear();
+    return ipcRenderer.invoke('app:clear');
+  },
+  onSyncProgress: (cb: (p: SyncProgress) => void) => {
+    const listener = (_e: unknown, p: SyncProgress) => cb(p);
     ipcRenderer.on('sync:progress', listener);
     return () => ipcRenderer.removeListener('sync:progress', listener);
   },
@@ -27,14 +42,13 @@ const api = {
     ipcRenderer.invoke('audio:preview', path, startSec, durSec, audioStartSec),
   scanQr: (path: string, localSec: number, fps: number, width: number, height: number, durationSec: number) =>
     ipcRenderer.invoke('qr:scan', path, localSec, fps, width, height, durationSec),
-  saveExport: (defaultName: string, content: string): Promise<string | null> => ipcRenderer.invoke('export:save', defaultName, content),
-  chooseExport: (defaultName: string): Promise<string | null> => ipcRenderer.invoke('export:choose', defaultName),
-  writeExport: (path: string, content: string): Promise<string | null> => ipcRenderer.invoke('export:write', path, content),
-  renderDrift: (target: string, jobs: unknown) => ipcRenderer.invoke('drift:render', target, jobs),
-  onDriftProgress: (cb: (p: { done: number; total: number }) => void) => {
-    const listener = (_e: unknown, p: { done: number; total: number }) => cb(p);
-    ipcRenderer.on('drift:progress', listener);
-    return () => ipcRenderer.removeListener('drift:progress', listener);
+  saveExport: (defaultName: string, job: import('../core/recorderExport.ts').TimelineExport, copies: string[]): Promise<import('../core/recorderExport.ts').SavedTimeline | null> =>
+    ipcRenderer.invoke('export:save', defaultName, job, copies),
+  cancelExport: () => ipcRenderer.send('export:cancel'),
+  onExportProgress: (cb: (state: import('../core/recorderExport.ts').ExportProgress) => void) => {
+    const listener = (_e: unknown, p: import('../core/recorderExport.ts').ExportProgress) => cb(p);
+    ipcRenderer.on('export:progress', listener);
+    return () => ipcRenderer.removeListener('export:progress', listener);
   },
   saveExtendedReport: (defaultName: string, clips: { camera: string; path: string; audioChannels: number }[], report: string): Promise<string | null> =>
     ipcRenderer.invoke('report:extended', defaultName, clips, report),

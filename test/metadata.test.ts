@@ -36,7 +36,7 @@ test('Sony XML 25p: тайм-код, время съёмки, модель, га
   assert.equal(m.durationSec, 9.6);
   assert.equal(m.tc!.seconds, 23 * 3600 + 30 * 60 + 29 + 2 / 25);
   assert.equal(m.captureFps, null);
-  assert.equal(m.playable, false);
+  assert.equal(m.playable, true); // High 4:2:2 проверяется самим плеером
 });
 
 test('Sony XML 50p: монтажка показывает :38, а время то же самое', () => {

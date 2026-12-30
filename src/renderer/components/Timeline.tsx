@@ -6,11 +6,9 @@ import { api, cameraColor } from '../api.ts';
 import { IconCamera, IconHeadphones, IconPlus } from '../icons.tsx';
 import { audible, newCamera } from '../state.ts';
 import type { Viewport } from '../state.ts';
-import { getWaveform, useWaveformVersion } from '../waveforms.ts';
+import { getWaveform, scheduleWaveforms, useWaveformVersion } from '../waveforms.ts';
 import { isMac } from '../platform.ts';
 import { WAVE_RATE } from '../../core/audioSync.ts';
-import { driftJobs } from '../../core/driftExport.ts';
-import type { DriftJob } from '../../core/driftExport.ts';
 import { ALONE_NOTE, unsureDetails, unsureNote, unsureOf } from '../../core/unsure.ts';
 import { trackOrder } from '../../core/trackOrder.ts';
 import { channelLabels, laneKey } from '../../core/channels.ts';
@@ -56,7 +54,7 @@ function trackInfo(cam: Camera): string {
 }
 
 export function Timeline() {
-  const { state, dispatch, placements, synced, issues, addFolders } = useApp();
+  const { state, dispatch, placements, synced, issues, addFolders, drift: view } = useApp();
   const stateRef = useRef(state);
   stateRef.current = state;
   const wrapRef = useRef<HTMLDivElement>(null);
@@ -74,6 +72,12 @@ export function Timeline() {
     }
   });
   const waveVersion = useWaveformVersion();
+  const busy = state.playing || !!state.audioRun || !!state.qrRun || state.cameras.some(c => !!c.scanning);
+  useEffect(() => {
+    // У рекордера волна нужна ещё и в окне предпросмотра.
+    if (!busy) scheduleWaveforms(view.cameras.flatMap(c => c.clips), showWaves);
+    return () => scheduleWaveforms([], false);
+  }, [busy, view.cameras, showWaves]);
   const [menu, setMenu] = useState<{ x: number; y: number; clipId: string; cameraId: string; localSec: number } | null>(null);
   const tz = state.sync?.displayTzOffsetMin ?? -new Date().getTimezoneOffset();
 
@@ -94,13 +98,13 @@ export function Timeline() {
     let y = RULER_H - sy;
     // Сверху — дорожки с меньшим количеством материала, звук — под камерами (core/trackOrder.ts). index — место
     // дорожки в проекте: по нему цвет и куда бросать файлы; pos — место на экране.
-    return trackOrder(state.cameras, state.materialOrder).map((c, pos) => {
+    return trackOrder(view.cameras, state.materialOrder).map((c, pos) => {
       const h = ROW_H * (lanesByCam.get(c.id) ?? 1);
-      const r = { cam: c, index: state.cameras.indexOf(c), pos, y, h };
+      const r = { cam: c, index: view.cameras.indexOf(c), pos, y, h };
       y += h;
       return r;
     });
-  }, [state.cameras, state.materialOrder, lanesByCam, sy]);
+  }, [view.cameras, state.materialOrder, lanesByCam, sy]);
   // Колонка названий прокручивается вместе с дорожками.
   useEffect(() => {
     const el = headsRef.current;
@@ -165,10 +169,10 @@ export function Timeline() {
   const aloneClips = useMemo(() => new Set(synced ? state.audio?.alone ?? [] : []), [synced, state.audio]);
   const unsureByCam = useMemo(() => new Map(state.cameras.map((c) => [c.id, synced ? unsureOf(c, state.audio) : unsureOf(c, null)])), [state.cameras, state.audio, synced]);
   const speedClips = useMemo(() => new Set(state.cameras.flatMap((c) => c.clips.filter((x) => x.captureFps !== null).map((x) => x.id))), [state.cameras]);
-  // Записи с ходом часов: в таймлинию монтажки вместо них встанут выровненные копии — оригиналы не меняются.
+  // Записи с ходом часов: при экспорте проверяем поправку — оригиналы не меняются.
   const driftClips = useMemo(
-    () => new Map<string, DriftJob>(synced && state.sync ? driftJobs(state.cameras, state.sync, state.audio).map((j) => [j.clipId, j]) : []),
-    [synced, state.cameras, state.sync, state.audio],
+    () => new Map(view.active.map(r => [r.clipId, r])),
+    [view.active],
   );
 
   // Отрисовка.
@@ -262,7 +266,8 @@ export function Timeline() {
         g.globalAlpha = 1;
 
         // Волна звука внутри клипа: одинаковые всплески у разных камер стоят на одной вертикали.
-        const wave = showWaves ? getWaveform(p.clipId) : undefined;
+        const clip = r.cam.clips.find((c) => c.id === p.clipId);
+        const wave = showWaves && clip ? getWaveform(clip) : undefined;
         if (wave && w > 3) {
           const levels = pyramid(wave);
           const perPx = vp.secPerPx * WAVE_RATE;
@@ -287,8 +292,7 @@ export function Timeline() {
           }
         }
 
-        // Выравнивание хода часов: в таймлинию монтажки вместо этой записи встанет выровненная копия. Штриховка
-        // по нижнему краю — та же запись, растянутая; в подписи — имя копии.
+        // Штриховка отмечает записи, которые сейчас звучат с коррекцией дрейфа.
         const drift = driftClips.get(p.clipId);
         if (drift && w > 3) {
           const band = Math.min(7, h / 3);
@@ -351,14 +355,12 @@ export function Timeline() {
           g.stroke();
         }
         if (w > 54) {
-          const clip = r.cam.clips.find((c) => c.id === p.clipId);
           g.save();
           g.beginPath();
           g.rect(x0 + 6, y0, w - 10, h);
           g.clip();
           g.fillStyle = colored || isSpeed ? 'rgba(0,0,0,0.78)' : '#e0e1e5';
-          const copyName = drift?.outName.split('/').pop();
-          g.fillText(isSpeed ? `S&Q · ${clip?.name ?? ''}` : copyName ? `${clip?.name ?? ''} → ${copyName}` : clip?.name ?? '', x0 + 6, y0 + 13);
+          g.fillText(isSpeed ? `S&Q · ${clip?.name ?? ''}` : clip?.name ?? '', x0 + 6, y0 + 13);
           g.restore();
         }
       }
@@ -712,10 +714,10 @@ export function Timeline() {
                 return (
                   <button
                     className="tl-unsure"
-                    title={`Без сверки по звуку — ${pluralRu(u.ids.length, 'клип', 'клипа', 'клипов')} (на дорожке обведены пунктиром). Обычно они стоят верно, по тайм-коду и часам, но звук этого не подтвердил:\n${unsureDetails(u)}\n\nЩелчок — к следующему такому клипу.`}
+                    title={`Проверьте ${pluralRu(u.ids.length, 'клип', 'клипа', 'клипов')} в пунктирной рамке.\n${unsureDetails(u)}\n\nНажмите, чтобы перейти к следующему такому клипу.`}
                     onClick={(e) => { e.stopPropagation(); nextUnsure(r.cam.id); }}
                   >
-                    {u.ids.length} без сверки
+                    Проверить {u.ids.length}
                   </button>
                 );
               })()}

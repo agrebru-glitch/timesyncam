@@ -3,7 +3,8 @@ import type { Camera, ClipMeta, Placement } from '../../core/types.ts';
 import { formatDate, formatDurationHuman, formatTimecodeAt } from '../../core/format.ts';
 import { trackOrder } from '../../core/trackOrder.ts';
 import { PREVIEW_KEY, SOUND_KEY, useApp } from '../App.tsx';
-import { api, cameraColor, mediaUrl } from '../api.ts';
+import { cameraColor } from '../api.ts';
+import { VideoBuffer } from '../previewVideo.ts';
 import { getWaveform, useWaveformVersion } from '../waveforms.ts';
 import { WAVE_RATE } from '../../core/audioSync.ts';
 import { IconCamera, IconFrameBack, IconFrameFwd, IconHeadphones, IconNext, IconPause, IconPlay, IconPrev, IconSync } from '../icons.tsx';
@@ -34,7 +35,7 @@ function AudioTile({ cam, index, hit, next }: { cam: Camera; index: number; hit:
   const { state, synced } = useApp();
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const waveVersion = useWaveformVersion();
-  const wave = hit ? getWaveform(hit.clip.id) : undefined;
+  const wave = hit ? getWaveform(hit.clip) : undefined;
   const local = hit && state.playhead !== null ? state.playhead - hit.placement.start : 0;
 
   useEffect(() => {
@@ -88,48 +89,28 @@ function AudioTile({ cam, index, hit, next }: { cam: Camera; index: number; hit:
 }
 
 function Tile({ cam, index, big }: { cam: Camera; index: number; big: boolean }) {
-  const { state, dispatch, placements, synced } = useApp();
-  const videoRef = useRef<HTMLVideoElement>(null);
-  const [still, setStill] = useState<string | null>(null);
+  const { state, dispatch, placements, synced, videoRunning } = useApp();
+  const host = useRef<HTMLDivElement>(null);
+  const buffer = useRef<VideoBuffer | null>(null);
+  const [flag, setFlag] = useState('');
   const { hit, next } = clipAt(cam, placements, state.playhead);
-  const source = hit ? (hit.clip.proxyPath ?? (hit.clip.playable ? hit.clip.path : null)) : null;
+  const clip = hit?.clip;
   const expected = hit && state.playhead !== null ? state.playhead - hit.placement.start : 0;
   const isActive = state.activeCameraId === cam.id || (state.activeCameraId === null && index === 0);
-  // Со звуком предпросмотра видео молчит: звук всех дорожек идёт через общие часы. Без него слышна активная камера.
-  const muted = state.soundOn || !isActive;
-
-  // Видео: держим кадр в соответствии с курсором таймлинии.
+  const large = state.viewMode === 'single' || state.cameras.length === 1;
   useEffect(() => {
-    const v = videoRef.current;
-    if (!v || !source) return;
-    if (state.playing) {
-      if (v.paused) void v.play().catch(() => undefined);
-      if (Math.abs(v.currentTime - expected) > 0.25) v.currentTime = expected;
-    } else {
-      if (!v.paused) v.pause();
-      if (Math.abs(v.currentTime - expected) > 0.02) v.currentTime = expected;
-    }
-  }, [source, expected, state.playing]);
-
-  // Без прокси — стоп-кадр через ffmpeg, когда курсор остановился.
-  const stillKey = hit && hit.clip.hasVideo && !source && !state.playing ? `${hit.clip.path}@${expected.toFixed(2)}` : null;
-  useEffect(() => {
-    if (!stillKey || !hit) return;
-    let cancelled = false;
-    const t = setTimeout(async () => {
-      const img = await api.grabFrame(hit.clip.path, expected);
-      if (!cancelled && img) setStill(img);
-    }, 180);
+    setFlag('');
+    if (!host.current || !clip?.hasVideo) return;
+    const player = new VideoBuffer(host.current, clip, large, setFlag);
+    buffer.current = player;
     return () => {
-      cancelled = true;
-      clearTimeout(t);
+      player.dispose();
+      buffer.current = null;
     };
-  }, [stillKey]);
+  }, [clip, large]);
   useEffect(() => {
-    if (!hit || source || state.playing) setStill(null);
-  }, [hit?.clip.id, !!source, state.playing]);
-
-  const flag = !hit || !hit.clip.hasVideo ? null : source ? (hit.clip.proxyPath ? 'прокси' : 'оригинал') : 'стоп-кадр';
+    buffer.current?.update(expected, state.playing && videoRunning);
+  }, [expected, state.playing, videoRunning, clip, large]);
   const audioOnly = cam.clips.length > 0 && cam.clips.every((c) => !c.hasVideo);
 
   return (
@@ -139,16 +120,7 @@ function Tile({ cam, index, big }: { cam: Camera; index: number; big: boolean })
       onDoubleClick={() => dispatch({ type: 'view-mode', mode: big ? 'multi' : 'single', cameraId: cam.id })}
       title={big ? 'Двойной щелчок — вернуться к мультивью' : 'Двойной щелчок — показать крупно'}
     >
-      {source && hit && (
-        <video
-          ref={videoRef}
-          src={mediaUrl(source)}
-          muted={muted}
-          preload="auto"
-          onLoadedMetadata={(e) => { (e.target as HTMLVideoElement).currentTime = expected; }}
-        />
-      )}
-      {!source && hit && hit.clip.hasVideo && still && <img src={still} alt="" />}
+      <div ref={host} />
       {audioOnly && <AudioTile cam={cam} index={index} hit={hit} next={next} />}
       {!audioOnly && hit && !hit.clip.hasVideo && <div className="tile-note">Только звук · {hit.clip.name}</div>}
       {!audioOnly && !hit && (
@@ -175,9 +147,9 @@ function Tile({ cam, index, big }: { cam: Camera; index: number; big: boolean })
 }
 
 export function Viewer() {
-  const { state, dispatch, placements, synced, fps } = useApp();
+  const { state, dispatch, placements, synced, fps, videoRunning, drift } = useApp();
   const tz = state.sync?.displayTzOffsetMin ?? -new Date().getTimezoneOffset();
-  const cams = state.cameras;
+  const cams = drift.cameras;
   const single = state.viewMode === 'single' || cams.length === 1;
   const active = cams.find((c) => c.id === state.activeCameraId) ?? cams[0];
   const shown = single ? [active] : trackOrder(cams, state.materialOrder);
@@ -192,6 +164,7 @@ export function Viewer() {
   };
   const setPreview = (on: boolean) => {
     dispatch({ type: 'preview', on });
+    if (!on && !state.soundOn) setSound(true);
     try {
       localStorage.setItem(PREVIEW_KEY, on ? '1' : '0');
     } catch {
@@ -224,11 +197,11 @@ export function Viewer() {
         )}
         <button
           className={`btn small ${state.previewOn ? '' : 'ghost'}`}
-          aria-pressed={state.previewOn}
+          aria-pressed={!state.previewOn}
           onClick={() => setPreview(!state.previewOn)}
-          title={state.previewOn ? 'Выключить показ видео — программа станет легче на слабом компьютере' : 'Включить показ видео'}
+          title={state.previewOn ? 'Слушать звук дорожек без декодирования видео' : 'Включить показ видео'}
         >
-          {state.previewOn ? 'Предпросмотр вкл.' : 'Предпросмотр выкл.'}
+          {state.previewOn ? 'Только аудио' : 'Включить видео'}
         </button>
         <button
           className={`btn small ${state.soundOn ? '' : 'ghost'}`}
@@ -240,6 +213,9 @@ export function Viewer() {
         >
           {state.soundOn ? 'Звук вкл.' : 'Звук выкл.'}
         </button>
+        {state.previewOn && state.playing && !videoRunning && !state.soundLoading && (
+          <span className="sound-loading" role="status"><IconSync className="icon spin" />Буферизация видео</span>
+        )}
         {state.soundOn && state.soundLoading && (
           <span className="sound-loading" role="status" title={state.soundLoading.playing ? 'Дорожка не успела прочитать звук к месту курсора — вступит на своём месте, как только прочитает' : 'Звук начнётся, когда прочитаны все дорожки: так они звучат вместе с первой секунды'}>
             <IconSync className="icon spin" />
@@ -264,9 +240,9 @@ export function Viewer() {
       ) : (
         <div className="tiles preview-off">
           <div className="preview-off-box">
-            <b>Предпросмотр выключен</b>
-            <span>Видео не читается и не проигрывается — синхронизация и экспорт работают как обычно, курсор по таймлинии ходит.</span>
-            <button className="btn small" onClick={() => setPreview(true)}>Включить</button>
+            <b>{state.soundOn ? 'Только аудио' : 'Видео и звук выключены'}</b>
+            <span>Видеоплееры остановлены. Синхронизация и экспорт работают как обычно.</span>
+            <button className="btn small" onClick={() => setPreview(true)}>Включить видео</button>
           </div>
         </div>
       )}

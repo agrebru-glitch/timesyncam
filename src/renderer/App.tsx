@@ -1,5 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useReducer, useRef, useState } from 'react';
 import { startupSupportNotice } from './supportNotice.ts';
+import { fileTimeIssues } from './issueFilters.ts';
 import type { Dispatch } from 'react';
 import type { ClipMeta, Issue, Placement } from '../core/types.ts';
 import { applyRelocation, pilePlacements, planRelocation, relocateFrames, relocationIssues, runSync } from '../core/sync.ts';
@@ -11,18 +12,20 @@ import { rateValue } from '../core/timecode.ts';
 import { pluralRu } from '../core/format.ts';
 import { api } from './api.ts';
 import { audible, canExport, initialState, isScanning, needsSync, newCamera, reducer } from './state.ts';
+import { videoReady, videoStarved } from './previewVideo.ts';
 import { previewAudio } from './previewAudio.ts';
 import { playNotifySound } from './notifySound.ts';
+import { driftView } from '../core/driftExport.ts';
 import { audioByChannel } from '../core/channels.ts';
 import type { Action, ControlInfo, State, SyncMode } from './state.ts';
 import { QrScreen } from './components/QrScreen.tsx';
 import { SyncMenu } from './components/SyncMenu.tsx';
-import { requestWaveforms } from './waveforms.ts';
+import { SyncDetails } from './components/SyncDetails.tsx';
 import { IconExport, IconHeart, IconTelegram, IconLock, IconQr, IconSync, IconX, LogoMark } from './icons.tsx';
 import { CameraPanel } from './components/CameraPanel.tsx';
 import { Viewer } from './components/Viewer.tsx';
 import { Timeline } from './components/Timeline.tsx';
-import { ErrorsPage } from './components/ErrorsPage.tsx';
+import { ErrorsPage, type IssueView } from './components/ErrorsPage.tsx';
 import { FaqPage } from './components/FaqPage.tsx';
 import { ExportDialog } from './components/ExportDialog.tsx';
 import { SplitDialog } from './components/SplitDialog.tsx';
@@ -30,6 +33,8 @@ import { OrderDialog } from './components/OrderDialog.tsx';
 import { isMac } from './platform.ts';
 
 interface Ctx {
+  drift: ReturnType<typeof driftView>;
+  videoRunning: boolean;
   state: State;
   dispatch: Dispatch<Action>;
   placements: Placement[];
@@ -90,6 +95,8 @@ let controlIssueSeq = 0;
 
 export function App() {
   const [state, dispatch] = useReducer(reducer, initialState, (s) => ({ ...s, syncMode: savedMode(), previewOn: savedPreview(), soundOn: savedSound(), materialOrder: savedOrder() }));
+  const [videoRunning, setVideoRunning] = useState(false);
+  const issueView = useRef<IssueView | null>(null);
   const stateRef = useRef(state);
   stateRef.current = state;
 
@@ -98,12 +105,16 @@ export function App() {
   }, []);
 
   const synced = !!state.sync && !needsSync(state);
+  const drift = useMemo(
+    () => driftView(state.cameras, synced ? state.sync : null, state.audio, state.useDrift),
+    [state.cameras, state.sync, state.audio, state.useDrift, synced],
+  );
   const placements = useMemo(
-    () => (synced && state.sync ? state.sync.placements : pilePlacements(state.cameras)),
-    [synced, state.sync, state.cameras],
+    () => (drift.sync?.placements ?? pilePlacements(state.cameras)),
+    [drift.sync, state.cameras],
   );
   const issues = useMemo(() => {
-    const list = [...state.scanIssues, ...(synced && state.sync ? state.sync.issues : []), ...(synced && state.audio ? state.audio.issues : []), ...(synced ? state.controlIssues : [])];
+    const list = [...state.scanIssues, ...(synced && state.sync ? fileTimeIssues(state.sync.issues, state.audio) : []), ...(synced && state.audio ? state.audio.issues : []), ...(synced ? state.controlIssues : [])];
     if (state.tools && !state.tools.ffprobe) {
       list.unshift({
         id: 'tools', severity: 'error', cameraId: null,
@@ -164,7 +175,6 @@ export function App() {
       }
     }
     dispatch({ type: 'scan-done', cameraId: targetId, clips: res?.clips ?? [], folders: res?.folders ?? [], issues: scanIssues });
-    if (res) requestWaveforms(res.clips);
     return res?.clips ?? [];
   }, []);
 
@@ -340,11 +350,12 @@ export function App() {
       dispatch({ type: 'export-hint', show: true });
       return;
     }
-    dispatch({ type: 'audio-start' });
+    dispatch({ type: 'audio-start', now: performance.now() });
     // Сверка идёт в фоновом потоке — окно не замирает, её можно остановить.
-    const offProgress = api.onSyncProgress(({ done, total }) => dispatch({ type: 'audio-progress', done, total }));
+    const offProgress = api.onSyncProgress(progress => dispatch({ type: 'audio-progress', progress, now: performance.now() }));
     try {
       const audio = await api.syncAudio({
+        correctDrift: s.correctDrift,
         cameras,
         coarse,
         searchSec: AUDIO_SEARCH_SEC,
@@ -367,7 +378,7 @@ export function App() {
       }
       dispatch({ type: 'audio-done', result: audio });
       // Звук и контрольные кадры могли передвинуть камеры на часы — заново показываем всю съёмку.
-      dispatch({ type: 'synced', result: runSync(stateRef.current.cameras, audio.corrections, new Set([...heardCameras(audio), ...fixed])), fit: true });
+      dispatch({ type: 'synced', result: runSync(stateRef.current.cameras, audio.corrections, new Set([...heardCameras(audio), ...fixed]), audio.channelPairs), fit: true });
       playNotifySound('sync');
       dispatch({ type: 'export-hint', show: true });
     } catch {
@@ -383,7 +394,7 @@ export function App() {
     const s = stateRef.current;
     if (s.sync && s.syncedVersion === s.version && !s.audioRun && !s.qrRun) {
       const heard = new Set([...heardCameras(s.audio), ...s.controlFixed]);
-      dispatch({ type: 'synced', result: runSync(s.cameras, s.audio?.corrections ?? s.controlPre, heard), fit: false });
+      dispatch({ type: 'synced', result: runSync(s.cameras, s.audio?.corrections ?? s.controlPre, heard, s.audio?.channelPairs), fit: false });
     }
   }, [shiftKey]);
 
@@ -446,7 +457,7 @@ export function App() {
   useEffect(() => {
     if (!state.playing) return;
     const end = Math.max(0, ...placements.map((p) => p.end));
-    let started = stateRef.current.playhead ?? 0;
+    const started = stateRef.current.playhead ?? 0;
     if (!placements.length || started >= end) {
       dispatch({ type: 'play', playing: false });
       return;
@@ -454,42 +465,61 @@ export function App() {
     let raf = 0;
     let last = performance.now();
     const sound = state.soundOn && state.tab === 'sync';
-    let lastSet = started;
-    // Каналы рекордера — отдельными дорожками звука: у каждого свои M и S.
-    const channels = (cams: typeof state.cameras) => audioByChannel(cams, placements);
-    if (sound) {
-      const ch = channels(stateRef.current.cameras);
-      void previewAudio.start(started, ch.cameras, ch.placements, (id) => audible(stateRef.current.mix, id));
-    }
+    const session = new AbortController();
+    const stopWithError = (reason: unknown) => {
+      if (session.signal.aborted) return;
+      session.abort();
+      if (sound) previewAudio.stop();
+      dispatch({ type: 'play', playing: false });
+      dispatch({ type: 'toast', text: reason instanceof Error ? reason.message : 'Не удалось подготовить предпросмотр.' });
+    };
+    const timeout = window.setTimeout(() => stopWithError(new Error('Предпросмотр не готов за 45 секунд. Проверьте доступ к файлам.')), 45000);
+    const video = state.previewOn ? videoReady(session.signal) : Promise.resolve();
+    const ch = sound ? audioByChannel(drift.cameras, placements) : null;
+    const audio = ch ? previewAudio.start(started, ch.cameras, ch.placements, (id) => audible(stateRef.current.mix, id), video) : undefined;
+    let clockStarted = false;
     const tick = (now: number) => {
-      const s = stateRef.current;
-      const dt = (now - last) / 1000;
-      last = now;
-      let next = (s.playhead ?? 0) + dt;
-      if (sound) {
-        // Курсор переставили на ходу (к следующему клипу, клавишами) — звук начинается заново с нового места.
-        if (s.playhead !== null && Math.abs(s.playhead - lastSet) > 0.05) {
-          started = s.playhead;
-          const ch = channels(s.cameras);
-          void previewAudio.start(started, ch.cameras, ch.placements, (id) => audible(stateRef.current.mix, id));
-        }
-        // Звук не запустился (нет устройства вывода) — курсор идёт по обычным часам.
-        if (previewAudio.running) next = previewAudio.position() ?? (s.playhead ?? started);
+      if (session.signal.aborted) return;
+      // Отсчёт от запуска, а не от последней отрисовки React: пропуск кадра не равен перемотке.
+      const next = sound && previewAudio.running
+        ? previewAudio.position() ?? started
+        : started + Math.max(0, now - last) / 1000;
+      // AudioContext может сообщить running до первого сэмпла устройства.
+      if (!clockStarted && next > started) {
+        clearTimeout(timeout);
+        clockStarted = true;
+        setVideoRunning(true);
+      }
+      if (!clockStarted) {
+        raf = requestAnimationFrame(tick);
+        return;
+      }
+      if ((state.previewOn && videoStarved()) || (sound && previewAudio.starved(next))) {
+        // Не пропускаем неготовый фрагмент. Возобновление проходит через тот же общий старт.
+        if (sound) previewAudio.stop();
+        dispatch({ type: 'playhead', at: stateRef.current.playhead ?? started });
+        return;
       }
       if (next >= end) {
         dispatch({ type: 'play', playing: false });
         return;
       }
-      lastSet = next;
-      dispatch({ type: 'playhead', at: next });
+      dispatch({ type: 'tick', at: next, revision: state.seekRevision });
       raf = requestAnimationFrame(tick);
     };
-    raf = requestAnimationFrame(tick);
+    void Promise.all([video, audio]).then(() => {
+      if (session.signal.aborted) return;
+      last = performance.now();
+      raf = requestAnimationFrame(tick);
+    }).catch(stopWithError);
     return () => {
+      clearTimeout(timeout);
+      session.abort();
       cancelAnimationFrame(raf);
+      setVideoRunning(false);
       if (sound) previewAudio.stop();
     };
-  }, [state.playing, placements, state.soundOn, state.tab]);
+  }, [state.playing, state.seekRevision, placements, drift.cameras, state.soundOn, state.tab, state.previewOn, state.viewMode]);
 
   // Подгрузка звука — в строку над предпросмотром.
   useEffect(() => {
@@ -502,9 +532,9 @@ export function App() {
   // Mute и Solo на ходу.
   useEffect(() => {
     if (!previewAudio.running) return;
-    const ch = audioByChannel(state.cameras, placements);
+    const ch = audioByChannel(drift.cameras, placements);
     previewAudio.update(ch.cameras, ch.placements, (id) => audible(state.mix, id));
-  }, [state.mix, state.cameras, placements]);
+  }, [state.mix, drift.cameras, placements]);
 
   // Клавиши как в монтажке: пробел, стрелки (Shift — по секунде), Home/End.
   // На Mac без клавиш Home/End то же делают ⌘ + ← →.
@@ -545,7 +575,7 @@ export function App() {
       // запоминать необязательно
     }
   }, []);
-  const ctx: Ctx = { state, dispatch, placements, synced, issues, fps, addFolders, doSync, setMaterialOrder };
+  const ctx: Ctx = { drift, videoRunning, state, dispatch, placements, synced, issues, fps, addFolders, doSync, setMaterialOrder };
   const scanning = isScanning(state);
   const wantSync = needsSync(state) && !scanning;
   const exportOk = canExport(state);
@@ -555,14 +585,12 @@ export function App() {
   const scanTotal = state.cameras.reduce((n, c) => n + (c.scanning?.total ?? 0), 0);
   const progress = state.qrRun
     ? state.qrRun.done / Math.max(1, state.qrRun.total)
-    : state.audioRun
-      ? state.audioRun.frac
-      : scanning && scanTotal ? scanDone / scanTotal : 0;
+    : scanning && scanTotal ? scanDone / scanTotal : 0;
   const counts = { error: 0, warning: 0, info: 0 };
   for (const i of issues) counts[i.severity] += 1;
   // На вкладке — только то, что стоит открыть: исправить (красное) или проверить (жёлтое). Сведения число не показывают.
   const badge = counts.error ? 'danger' : 'warning';
-  const badgeCount = counts.error || counts.warning;
+  const badgeCount = counts.error + counts.warning;
 
   const exportTitle = scanning
     ? 'Дождитесь, пока программа дочитает клипы'
@@ -598,7 +626,7 @@ export function App() {
           </nav>
           <span className="spacer" />
           <div className="sync-wrap">
-            <button
+            {state.audioRun ? <SyncDetails run={state.audioRun} mode={state.syncMode} /> : <button
               className={`btn ${wantSync && !busy ? 'primary pulse' : ''} ${busy ? 'busy' : ''}`}
               style={busy ? ({ '--progress': `${Math.round(progress * 100)}%` } as React.CSSProperties) : undefined}
               aria-busy={busy}
@@ -611,11 +639,9 @@ export function App() {
                   ? 'Читаю клипы…'
                   : state.qrRun
                     ? `Читаю экран синхронизации ${state.qrRun.done} из ${state.qrRun.total}`
-                  : state.audioRun
-                    ? `Сверяю звук${state.audioRun.total ? ` ${Math.round(state.audioRun.frac * 100)} %` : '…'}`
-                    : 'Синхронизировать'}
+                  : 'Синхронизировать'}
               </span>
-            </button>
+            </button>}
             {state.audioRun && (
               <button className="btn ghost sync-stop" title="Остановить сверку по звуку — камеры останутся по тайм-коду и часам" onClick={() => void api.cancelSync()}>
                 <IconX /> Остановить
@@ -636,16 +662,27 @@ export function App() {
         </header>
 
         {state.tab === 'sync' && <SyncWorkspace />}
-        {state.tab === 'errors' && <ErrorsPage />}
+        {state.tab === 'errors' && <ErrorsPage saved={issueView} />}
         {state.tab === 'faq' && <FaqPage />}
         <footer className="statusbar">
           <LogoMark className="statusbar-logo" />
           <span className="statusbar-name">TimesynCam {__APP_VERSION__}</span>
           {/* Долгая работа в фоне видна с любой вкладки и при закрытом окне экспорта. */}
-          {(state.exportRun || state.reportRun) && (
+          {state.reportRun && (
             <span className="statusbar-run" role="status">
               <IconSync className="icon spin" />
-              {state.exportRun ?? `Собираю расширенный отчёт: ${state.reportRun!.done} из ${state.reportRun!.total}`}
+              {`Собираю расширенный отчёт: ${state.reportRun!.done} из ${state.reportRun!.total}`}
+            </span>
+          )}
+          {synced && !busy && drift.available.length > 0 && (
+            <label className="drift-switch" title="Переключает звук в предпросмотре и при экспорте. Исходные файлы остаются на месте.">
+              <input type="checkbox" checked={state.useDrift} onChange={e => dispatch({ type: 'use-drift', enabled: e.target.checked })} />
+              Коррекция дрейфа · {state.useDrift ? drift.active.length + ' из ' + state.audio!.driftReview!.length : 'оригиналы'}
+            </label>
+          )}
+          {synced && !busy && !!state.audio?.driftReview?.length && !drift.available.length && (
+            <span className="drift-switch" title={state.audio.driftReview.find(r => r.reason)?.reason ?? 'Расстановка изменилась. Повторите синхронизацию.'}>
+              Дрейф не исправлен · оригиналы
             </span>
           )}
         </footer>
@@ -666,17 +703,18 @@ export function App() {
 // Синхронизация закончилась — подсказка под кнопкой «Экспорт»: дальше результат сохраняют для монтажки.
 // Уходит сама через 20 секунд, по крестику или когда открыли экспорт.
 function ExportHint() {
-  const { dispatch } = useApp();
+  const { dispatch, state } = useApp();
   useEffect(() => {
     const t = setTimeout(() => dispatch({ type: 'export-hint', show: false }), 20000);
     return () => clearTimeout(t);
   }, [dispatch]);
+  if (state.tab !== 'sync') return null;
   return (
     <div className="export-hint" role="status">
       <span className="export-hint-icon"><IconExport /></span>
       <div className="export-hint-text">
         <b>Синхронизация готова</b>
-        <span>Проверьте стыковку и сохраните таймлинию для монтажки.</span>
+        <span>Проверьте стыки и сохраните таймлинию для монтажа.</span>
         <div className="control-hint-actions">
           <button className="btn small primary" onClick={() => dispatch({ type: 'export-open', open: true })}>Экспорт</button>
         </div>

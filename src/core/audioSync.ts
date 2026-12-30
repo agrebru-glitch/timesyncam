@@ -164,6 +164,9 @@ export function peakDb(samples: Float32Array): number {
 }
 
 export interface AudioFetch {
+  // Ключ действителен только для неизменившегося исходника и точных границ окна.
+  sampleKey?: (clip: ClipMeta, startSec: number, durSec: number, channel: number) => Promise<string | null>;
+  spectral?: import('./spectralReview.ts').ReadSpectrum;
   features: (clip: ClipMeta, startSec: number, durSec: number) => Promise<AudioPiece | null>;
   samples: (clip: ClipMeta, startSec: number, durSec: number, channel: number) => Promise<Float32Array | null>; // 48 кГц
 }
@@ -228,6 +231,7 @@ export type AudioCameraStatus =
   | 'no-match' // общий звук есть, но совпадения не нашлось
   | 'no-audio'
   | 'silent' // звуковая дорожка есть, но в ней тишина — микрофон был выключен
+  | 'unreadable' // звук не удалось прочитать
   | 'disabled';
 
 export interface AudioCameraResult {
@@ -249,7 +253,8 @@ export interface DriftEstimate {
   points: number; // точек сверки, на которых измерен
   longestSec: number; // самая длинная запись устройства
   edgeErrorSec: number; // расхождение к краям этой записи, если ставить её по середине без выравнивания
-  apply: boolean; // оценка надёжна и расхождение заметно — при экспорте звук выравнивается
+  fitWindows?: Record<string, [number, number][]>; // интервалы оценки в секундах исходного файла
+  apply: boolean; // оценка надёжна и расхождение заметно — можно проверить отдельные записи
 }
 
 // Почему клип без сверки: звук не подтвердил его место или подтвердил хуже кадра.
@@ -261,6 +266,16 @@ export type UnsureReason =
   | 'rough'; // место найдено по звуку, но точность хуже кадра (эхо, далёкий микрофон)
 
 export interface AudioSyncResult {
+  channelPairs?: import('./recorderChannels.ts').ChannelPair[];
+  clockLinks?: import('./driftPairs.ts').ClockLink[];
+  driftReview?: import('./driftExport.ts').DriftReview[];
+  rechecks?: Record<string, {
+    refId: string; start: number; refStart: number; shift: number; original: number | null;
+    wave?: import('./spectralReview.ts').WaveVote[];
+    windows: { at: number; lagMs: number; score: number; ratio: number }[];
+    applied: boolean;
+    history: { at: string; action: 'apply' | 'undo'; before: number | null; after: number | null; blocked?: string }[];
+  }>;
   cameras: AudioCameraResult[];
   corrections: Record<string, number>; // поправка каждого клипа в секундах
   issues: Issue[];
@@ -273,7 +288,30 @@ export interface AudioSyncResult {
   alone?: string[];
 }
 
+export type SyncPhase = 'disks' | 'reading' | 'pairs' | 'wave' | 'layout' | 'baseline' | 'refine' | 'spectral' | 'long' | 'drift' | 'finish';
+export interface SyncActivity {
+  phase: SyncPhase;
+  pause?: 'pausing' | 'paused';
+  completed: number;
+  count: number;
+  active: number;
+  waiting: number;
+  file?: string;
+  fileSeconds?: number;
+  duration?: number;
+  fast: number;
+  cautious: number;
+}
+export interface SyncProgress {
+  done: number;
+  total: number;
+  activity?: SyncActivity;
+}
+
 export interface AudioOptions {
+  waitIfPaused?: () => Promise<void> | undefined;
+  onPhase?: (phase: SyncPhase, completed?: number, count?: number) => void;
+  readOrder?: (clip: ClipMeta) => string;
   searchSec: number;
   maxAnchors: number;
   isEnabled: (cameraId: string) => boolean;
@@ -287,6 +325,7 @@ export interface AudioOptions {
 
 // Задание сверки для фонового потока: то же, что AudioOptions, только без функций — их через поток не передать.
 export interface AudioJob {
+  correctDrift?: boolean;
   cameras: Camera[];
   coarse: SyncResult;
   searchSec: number;

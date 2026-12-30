@@ -263,7 +263,7 @@ async function run(v: Variant, seed: number) {
     samples: (c, s, d, ch) => audioSamples(c.path, s, d, ch, reportTiming(c)),
     whole: (c) => audioWholeFeatures(c.path, c.durationSec, reportTiming(c)),
   }, { searchSec: AUDIO_SEARCH_SEC, maxAnchors: 8, isEnabled: () => true, pre: {}, fixed: new Set(), controlClips: new Set() });
-  const final = runSync(cameras, audio.corrections, heardCameras(audio));
+  const final = runSync(cameras, audio.corrections, heardCameras(audio), audio.channelPairs);
   if (process.env.STRESS_LOG) {
     const name = (id: string) => cameras.find((c) => c.id === id)?.name ?? id;
     for (const c of coarse.cameras) console.log(`      раскладка ${name(c.cameraId)}: ${c.timeSource ?? 'нет времени'}, тк−часы ${c.timecodeVsClockSec?.toFixed(2) ?? '—'}, скачков ${c.timecodeJumps}, выброс даты ${c.dateOutlierSec ?? '—'}`);

@@ -1,7 +1,7 @@
 {
   "name": "timesyncam",
   "productName": "TimesynCam",
-  "version": "0.5.6",
+  "version": "0.5.7",
   "private": true,
   "description": "Синхронизация клипов с камер без внешнего тайм-кода и экспорт таймлинии в DaVinci Resolve и Premiere Pro",
   "author": "Andrey Grebenikov",
@@ -54,12 +54,13 @@
       "buildResources": "build"
     },
     "asarUnpack": [
-      "dist/main/syncWorker.cjs",
-      "dist/main/driftWorker.cjs"
+      "dist/main/volume-info.exe",
+      "dist/main/syncWorker.cjs"
     ],
     "files": [
       "dist/**/*",
       "!dist/**/*.map",
+      "!dist/main/driftWorker.cjs",
       "package.json"
     ],
     "extraResources": [

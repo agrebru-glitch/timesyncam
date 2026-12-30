@@ -64,7 +64,7 @@ const audio = await sync({ searchSec: AUDIO_SEARCH_SEC, maxAnchors: 8, isEnabled
 console.log(`  (сверка ${((performance.now() - t0) / 1000).toFixed(0)} с)`);
 for (const c of audio.cameras) console.log(`  ${c.cameraId}: ${c.status}${c.correction !== null ? `, поправка ${c.correction.toFixed(3)} с` : ''}, точек ${c.anchors.filter((a) => a.role !== 'ignored').length}`);
 for (const i of audio.issues) console.log(`  [${i.severity}] ${i.title}`);
-errors(runSync(cameras, audio.corrections), 'Тайм-код + звук');
+errors(runSync(cameras, audio.corrections, undefined, audio.channelPairs), 'Тайм-код + звук');
 
 // Контрольные кадры — короткие клипы с экраном синхронизации.
 const controls: { frame: ControlFrame; result: QrResult }[] = [];
@@ -83,4 +83,4 @@ const ctl = controlCorrections(controls, coarse.placements, new Set(coarse.camer
 t0 = performance.now();
 const withControl = await sync({ searchSec: AUDIO_SEARCH_SEC, maxAnchors: 8, isEnabled: () => true, pre: ctl.pre, fixed: ctl.fixed, controlClips: ctl.clips });
 console.log(`  (сверка ${((performance.now() - t0) / 1000).toFixed(0)} с)`);
-errors(runSync(cameras, withControl.corrections), 'Контрольный кадр + тайм-код + звук');
+errors(runSync(cameras, withControl.corrections, undefined, withControl.channelPairs), 'Контрольный кадр + тайм-код + звук');

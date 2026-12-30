@@ -31,6 +31,8 @@ export interface CameraInfo {
 
 export interface ClipMeta {
   id: string;
+  // Только в рабочей копии на время расчёта. Исходные метаданные не меняются.
+  channelPeerId?: string;
   path: string;
   name: string;
   sizeBytes: number;
@@ -56,7 +58,7 @@ export interface ClipMeta {
   clock: ClipClock | null;
   camera: CameraInfo;
   proxyPath: string | null;
-  playable: boolean; // можно ли проиграть оригинал во встроенном плеере
+  playable: boolean; // пробовать ли оригинал во встроенном плеере
 }
 
 export type Severity = 'error' | 'warning' | 'info';
@@ -68,6 +70,8 @@ export type IssueAction =
   | { kind: 'open-faq'; anchor: string };
 
 export interface Issue {
+  fileTime?: { name: string; clipIds: string[] };
+  recheckClipId?: string;
   id: string;
   severity: Severity;
   cameraId: string | null;

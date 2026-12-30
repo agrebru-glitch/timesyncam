@@ -1,6 +1,24 @@
 // Опции экспорта — все выключены по умолчанию: раскладку программы они не меняют, только то, что уйдёт в монтажку.
 import type { AudioSyncResult } from './audioSync.ts';
-import type { Camera, SyncResult } from './types.ts';
+import { frameDuration, sameRate } from './timecode.ts';
+import type { Camera, Rate, SyncResult } from './types.ts';
+
+export function hasMixedFrameRates(cameras: Camera[], sync: SyncResult, rate: Rate): boolean {
+  const placed = new Set(sync.placements.map(p => p.clipId));
+  return cameras.some(cam => cam.clips.some(c =>
+    c.hasVideo && c.rate && !sameRate(c.rate, rate) && placed.has(c.id)));
+}
+
+// Смена частоты при экспорте меняет оценку в кадрах, но не раскладку.
+export function frameWarnings(sync: SyncResult, audio: AudioSyncResult | null | undefined, rate: Rate): number {
+  if (!audio?.accuracy) return 0;
+  const frame = frameDuration(rate);
+  const alone = new Set(audio.alone);
+  return sync.placements.filter(({ clipId }) => {
+    const reason = audio.unsure?.[clipId];
+    return (!reason || reason === 'rough') && !alone.has(clipId) && (audio.accuracy?.[clipId] ?? 0) >= frame;
+  }).length;
+}
 
 // Проблемные клипы — те, чьё место звук не нашёл: устройство не нашлось по звуку, часть съёмки не связана
 // с остальной, или у устройства нет звука вовсе. Клипы, стоящие по тайм-коду рядом с найденными соседями,

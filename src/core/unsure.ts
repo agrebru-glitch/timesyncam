@@ -10,7 +10,7 @@ export const UNSURE_TEXT: Record<UnsureReason, string> = {
   neighbours: 'нет общего звука — стоит по соседним клипам',
   'not-found': 'по звуку место не найдено — стоит по часам',
   apart: 'часть съёмки не связана по звуку с остальной — стоит по часам',
-  rough: 'место найдено по звуку, но не точнее кадра',
+  rough: 'точность ограничена, проверьте стык',
 };
 
 const ORDER: UnsureReason[] = ['not-found', 'apart', 'neighbours', 'no-sound', 'rough'];
@@ -32,7 +32,7 @@ export function unsureOf(cam: Camera, audio: AudioSyncResult | null | undefined)
 
 // Строка для меню клипа: почему он без сверки.
 export function unsureNote(reason: UnsureReason): string {
-  return reason === 'rough' ? 'Сверен хуже кадра: место найдено по звуку, но совпадение нечёткое (эхо, далёкий микрофон)' : `Без сверки: ${UNSURE_TEXT[reason]}`;
+  return reason === 'rough' ? 'Проверьте стык по картинке. Точность до кадра не подтверждена.' : `Без сверки: ${UNSURE_TEXT[reason]}`;
 }
 
 // Клип, который не с чем сверить: в это время писало только его устройство.

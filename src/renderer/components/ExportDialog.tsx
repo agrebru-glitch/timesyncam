@@ -1,13 +1,11 @@
 import { useMemo, useState } from 'react';
-import { buildFcp7Xml, defaultResolution, defaultTimelineRate, TIMELINE_PRESETS } from '../../core/fcp7.ts';
-import { buildFcpxml } from '../../core/fcpxml.ts';
+import { defaultResolution, defaultTimelineRate, needsResolveTimecode, TIMELINE_PRESETS } from '../../core/fcp7.ts';
+import { planExport, type TimelineExport } from '../../core/recorderExport.ts';
 import { rateValue } from '../../core/timecode.ts';
-import { formatClockTime, formatDate, formatDurationHuman, formatSize, pluralRu } from '../../core/format.ts';
-import { driftJobs, withDriftCopies } from '../../core/driftExport.ts';
-import { moveToEnd, problemClips } from '../../core/exportOptions.ts';
+import { formatClockTime, formatDate, pluralRu } from '../../core/format.ts';
+import { frameWarnings, hasMixedFrameRates, moveToEnd, problemClips } from '../../core/exportOptions.ts';
 import { useApp } from '../App.tsx';
 import { api } from '../api.ts';
-import { playNotifySound } from '../notifySound.ts';
 
 const RESOLUTIONS = [
   { w: 1920, h: 1080, label: 'Full HD 1920×1080' },
@@ -20,16 +18,7 @@ const RESOLUTIONS = [
 // но DaVinci 21.2 папок из них не создаёт (проверено импортом через меню, и с XML по образцу PluralEyes тоже).
 type Format = 'fcp7' | 'fcpxml' | 'resolve-xml';
 const FORMAT_KEY = 'timesyncam.exportFormat';
-const DRIFT_KEY = 'timesyncam.driftCorrection';
-// Выравнивание хода часов включено по умолчанию; какие записи выравнивать, решает программа.
-function savedDrift(): boolean {
-  try {
-    return localStorage.getItem(DRIFT_KEY) !== '0';
-  } catch {
-    return true;
-  }
-}
-// По умолчанию — FCPXML для DaVinci: в нём стерео одной дорожкой. Выбор запоминается.
+
 function savedFormat(): Format {
   try {
     const v = localStorage.getItem(FORMAT_KEY);
@@ -40,8 +29,8 @@ function savedFormat(): Format {
 }
 
 export function ExportDialog() {
-  const { state, dispatch } = useApp();
-  const sync = state.sync!;
+  const { state, dispatch, drift } = useApp();
+  const sync = drift.sync!;
   const tz = sync.displayTzOffsetMin;
 
   const defaults = useMemo(() => {
@@ -54,19 +43,17 @@ export function ExportDialog() {
 
   const [name, setName] = useState(defaults.name);
   const [rateKey, setRateKey] = useState(`${defaults.rate.num}/${defaults.rate.den}`);
+  const [num, den] = rateKey.split('/').map(Number);
+  const frameCount = useMemo(() => frameWarnings(sync, state.audio, { num, den }), [sync, state.audio, num, den]);
   const resOptions = RESOLUTIONS.some((r) => r.w === defaults.res.width && r.h === defaults.res.height)
     ? RESOLUTIONS
     : [{ w: defaults.res.width, h: defaults.res.height, label: `${defaults.res.width}×${defaults.res.height}` }, ...RESOLUTIONS];
   const [resKey, setResKey] = useState(`${defaults.res.width}x${defaults.res.height}`);
   const [busy, setBusy] = useState(false);
   const [format, setFormat] = useState<Format>(savedFormat);
+  const [mixedMode, setMixedMode] = useState<'resolve' | 'fcp7'>('resolve');
   const hasRecorder = state.cameras.some((c) => c.clips.some((x) => !x.hasVideo && x.audioChannels > 0 && sync.placements.some((p) => p.clipId === x.id)));
 
-  const [driftOn, setDriftOn] = useState(savedDrift);
-  const [progress, setProgress] = useState<string | null>(null);
-  const jobs = useMemo(() => driftJobs(state.cameras, sync, state.audio), [state.cameras, sync, state.audio]);
-  const drifting = (state.audio?.drift ?? []).filter((d) => d.apply && jobs.some((j) => state.cameras.find((c) => c.id === d.cameraId)?.clips.some((k) => k.id === j.clipId)));
-  const copiesSize = jobs.reduce((s, j) => s + (state.cameras.flatMap((c) => c.clips).find((k) => k.id === j.clipId)?.sizeBytes ?? 0), 0);
 
   // Опции — выключены при каждом открытии: раскладку программы они не меняют, только то, что уйдёт в монтажку.
   const problems = useMemo(() => problemClips(state.cameras, state.audio), [state.cameras, state.audio]);
@@ -75,91 +62,85 @@ export function ExportDialog() {
   const [toEnd, setToEnd] = useState(false);
   const [noCamAudio, setNoCamAudio] = useState(false);
   const [multicam, setMulticam] = useState(false);
+  const [precise, setPrecise] = useState(false);
+  const [progress, setProgress] = useState({ checking: true, percent: 0 });
+  const [stopping, setStopping] = useState(false);
+  const [failure, setFailure] = useState('');
 
   const cams = state.cameras.filter((c) => sync.placements.some((p) => p.cameraId === c.id));
   const clipsCount = sync.placements.length;
   const errors = sync.issues.filter((i) => i.severity === 'error').length;
 
-  const save = async () => {
-    setBusy(true);
-    const [num, den] = rateKey.split('/').map(Number);
+  const layout = useMemo(() => {
     const [w, h] = resKey.split('x').map(Number);
-    const opts = {
-      name: name.trim() || 'TimesynCam',
+    const opts: TimelineExport['opts'] = {
+      name: 'TimesynCam',
+      audioOrder: format === 'resolve-xml' ? 'video' : undefined,
+      mixedFrameRateFormat: format === 'resolve-xml' ? mixedMode : undefined,
       rate: { num, den },
       width: w,
       height: h,
       cameraAudio: !(noCamAudio && hasRecorder && cameraHasAudio),
       multicam: multicam && format === 'fcpxml',
       materialOrder: state.materialOrder,
+      appliedShifts: new Map(Object.entries(state.audio?.rechecks ?? {})
+        .filter(([, r]) => r.applied)
+        .map(([id, r]) => [id, r.shift] as const)),
     };
-    const build = (c: typeof state.cameras, s0: typeof sync) => {
-      const s = toEnd && problemCount ? moveToEnd(s0, problems) : s0;
-      return format === 'fcpxml' ? buildFcpxml(c, s, opts) : buildFcp7Xml(c, s, { ...opts, audioOrder: format === 'resolve-xml' ? 'video' : undefined });
-    };
+    const job = { cameras: drift.cameras, sync: toEnd && problemCount ? moveToEnd(sync, problems) : sync,
+      opts, precise: false, fcpxml: format === 'fcpxml' };
+    const mixed = format !== 'fcp7' && hasMixedFrameRates(job.cameras, job.sync, opts.rate);
+    let chooseMode = false;
+    if (mixed && format === 'resolve-xml') {
+      const placed = new Set(job.sync.placements.map(p => p.clipId));
+      chooseMode = job.cameras.some(cam => cam.clips.some(c => placed.has(c.id) && needsResolveTimecode(c, opts.rate)));
+    }
+    return { job, plan: planExport(job), mixed, chooseMode };
+  }, [drift.cameras, sync, toEnd, problemCount, problems, resKey, num, den, format, mixedMode, noCamAudio,
+    hasRecorder, cameraHasAudio, multicam, state.materialOrder, state.audio]);
+  const { plan } = layout;
+  const unavailable = plan.blocked || (state.tools && (!state.tools.ffmpeg || !state.tools.ffprobe) ? 'Для создания WAV нужен FFmpeg.' : '');
+  const useWav = precise && hasRecorder && !unavailable;
+  const cameraMs = useWav ? plan.preciseCameraMs : plan.cameraMs;
+  const ms = (value: number) => value.toLocaleString('ru-RU', { maximumFractionDigits: 1 }) + ' мс';
+  const save = async () => {
+    setBusy(true);
+    setProgress({ checking: true, percent: 0 });
+    setFailure('');
+    const off = api.onExportProgress(setProgress);
     try {
       localStorage.setItem(FORMAT_KEY, format);
-      localStorage.setItem(DRIFT_KEY, driftOn ? '1' : '0');
     } catch {
       // запоминать выбор необязательно
     }
     try {
       const safe = (name.trim() || 'TimesynCam').replace(/[\\/:*?"<>|]/g, '_');
       const fileName = `${safe}.${format === 'fcpxml' ? 'fcpxml' : 'xml'}`;
-      if (!driftOn || !jobs.length) {
-        const path = await api.saveExport(fileName, build(state.cameras, sync));
-        if (path) {
-          dispatch({ type: 'export-open', open: false });
-          dispatch({ type: 'toast', text: 'Таймлиния сохранена', revealPath: path });
-        }
-        return;
+      const job = { ...layout.job, precise: useWav, opts: { ...layout.job.opts, name: name.trim() || 'TimesynCam' } };
+      const saved = await api.saveExport(fileName, job, drift.active.map(r => r.outPath!));
+      if (saved) {
+        dispatch({ type: 'export-open', open: false });
+        const info = saved.reused ? `. Готовых WAV использовано повторно — ${saved.reused}` : '';
+        dispatch({ type: 'toast', text: 'Таймлиния сохранена' + info, revealPath: saved.path });
       }
-      // С выравниванием: место для XML, копии звука рядом с ним, проверка каждой копии по звуку, потом XML.
-      const path = await api.chooseExport(fileName);
-      if (!path) return;
-      // Ход — и в окне, и в строке состояния: окно экспорта могут закрыть, а выравнивание идёт дальше.
-      const show = (text: string | null) => {
-        setProgress(text);
-        dispatch({ type: 'export-run', text });
-      };
-      show('Выравниваю звук…');
-      const off = api.onDriftProgress(({ done, total }) => show(`Выравниваю звук: запись ${Math.min(total, Math.floor(done) + 1)} из ${total}, ${Math.round((done / total) * 100)}%`));
-      const done = await api.renderDrift(path, jobs).finally(() => {
-        off();
-        show(null);
-      });
-      const mod = withDriftCopies(state.cameras, sync, jobs, done ?? []);
-      const saved = await api.writeExport(path, build(mod.cameras, mod.sync));
-      if (!saved) return;
-      if (jobs.length > 0) playNotifySound('sync');
-      const ok = (done ?? []).filter((r) => r.ok).length;
-      // Почему не выровнено — первая причина: не прошла проверку по звуку, не записалась копия или сбой потока.
-      const why = done === null ? 'выравнивание прервалось' : done.find((r) => !r.ok)?.reason;
-      dispatch({ type: 'export-open', open: false });
-      dispatch({
-        type: 'toast',
-        text: ok < jobs.length
-          ? `Таймлиния сохранена. Выровнено записей: ${ok} из ${jobs.length}, у остальных в XML оригиналы${why ? ` (${why})` : ''}`
-          : `Таймлиния сохранена, звук выровнен: ${ok} ${ok === 1 ? 'запись' : ok < 5 ? 'записи' : 'записей'}`,
-        revealPath: path,
-      });
     } catch (e) {
-      dispatch({ type: 'export-run', text: null });
-      setProgress(null);
-      dispatch({ type: 'toast', text: `Не удалось сохранить файл: ${e instanceof Error ? e.message : String(e)}` });
+      setFailure(e instanceof Error ? e.message : String(e));
     } finally {
+      off();
+      setStopping(false);
       setBusy(false);
     }
   };
 
   return (
-    <div className="scrim" onMouseDown={(e) => { if (e.target === e.currentTarget) dispatch({ type: 'export-open', open: false }); }}>
-      <div className="dialog" role="dialog" aria-label="Экспорт таймлинии">
+    <div className="scrim" onMouseDown={(e) => { if (!busy && e.target === e.currentTarget) dispatch({ type: 'export-open', open: false }); }}>
+      <div className="dialog export-dialog" role="dialog" aria-label="Экспорт таймлинии">
         <h2>Экспорт таймлинии</h2>
         <p className="lead">
           {pluralRu(cams.length, 'камера', 'камеры', 'камер')}, {pluralRu(clipsCount, 'клип', 'клипа', 'клипов')} ·{' '}
           {formatDate(sync.start, tz)}, {formatClockTime(sync.start, tz, false)}–{formatClockTime(sync.end, tz, false)}
         </p>
+        <fieldset disabled={busy}>
         <div className="field">
           <label htmlFor="ex-name">Название</label>
           <input id="ex-name" value={name} onChange={(e) => setName(e.target.value)} />
@@ -174,6 +155,11 @@ export function ExportDialog() {
             ))}
           </select>
         </div>
+        {frameCount > 0 && (
+          <div className="hint" role="status">
+            {drift.active.length ? 'До коррекции погрешность по звуку была в один кадр или больше.' : 'Погрешность по звуку в один кадр или больше.'} Проверьте {pluralRu(frameCount, 'клип', 'клипа', 'клипов')} по картинке.
+          </div>
+        )}
         <div className="field">
           <label htmlFor="ex-res">Разрешение</label>
           <select id="ex-res" value={resKey} onChange={(e) => setResKey(e.target.value)}>
@@ -183,26 +169,65 @@ export function ExportDialog() {
         <div className="field">
           <label htmlFor="ex-format">Для какой монтажки</label>
           <select id="ex-format" value={format} onChange={(e) => setFormat(e.target.value as Format)}>
-            <option value="fcpxml">DaVinci Resolve — FCPXML: стерео одной дорожкой, звук рекордера до сэмпла</option>
-            <option value="resolve-xml">DaVinci Resolve — XML: звук каждой камеры на своих дорожках, парами к видео</option>
+            <option value="fcpxml">DaVinci Resolve · FCPXML (стерео)</option>
+            <option value="resolve-xml">DaVinci Resolve · XML (звук по каналам)</option>
             <option value="fcp7">Premiere Pro — XML (Final Cut Pro 7)</option>
           </select>
         </div>
-        {drifting.length > 0 && (
+        {layout.chooseMode && (
+          <div className="field">
+            <label htmlFor="ex-mixed-mode">Режим в Resolve</label>
+            <select id="ex-mixed-mode" value={mixedMode} onChange={(e) => setMixedMode(e.target.value === 'fcp7' ? 'fcp7' : 'resolve')}>
+              <option value="resolve">Resolve</option>
+              <option value="fcp7">Final Cut Pro 7</option>
+            </select>
+          </div>
+        )}
+        {layout.mixed && (
+          <div className="note export-fps" role="status">
+            <strong>Разные частоты кадров.</strong>{' '}
+            {layout.chooseMode && <>Выберите тот же режим, что в настройках проекта Resolve в поле Mixed frame rate format. </>}
+            {layout.chooseMode && mixedMode === 'fcp7'
+              ? 'В режиме Final Cut Pro 7 звук может расходиться с изображением. Проверьте начало и конец записи.'
+              : <>В новом проекте до импорта выберите {layout.chooseMode ? 'режим Resolve' : 'Mixed frame rate format → Resolve'} и создайте пустую таймлинию.</>}
+          </div>
+        )}
+        {!!state.audio?.driftReview?.length && (
           <div className="drift-option">
-            <label className="check">
-              <input type="checkbox" checked={driftOn} onChange={(e) => setDriftOn(e.target.checked)} />
-              Выровнять ход часов звука
-            </label>
-            <div className="hint">
-              {drifting.map((d) => `«${state.cameras.find((c) => c.id === d.cameraId)?.name}»: часы ${d.ppm > 0 ? 'отстают' : 'спешат'} на ${Math.abs(d.ppm).toFixed(0)} ppm — за ${formatDurationHuman(d.longestSec)} это ${formatDurationHuman(2 * d.edgeErrorSec)}`).join('; ')}.
-              {driftOn
-                ? ` Программа сделает выровненные копии (${jobs.length} ${jobs.length === 1 ? 'файл' : jobs.length < 5 ? 'файла' : 'файлов'}, около ${formatSize(copiesSize)}) в папке «${name.trim() || 'TimesynCam'} — выровненный звук» рядом с XML, по папкам дорожек, проверит каждую по звуку и поставит в таймлинию их. Оригиналы и их папки не меняются.`
-                : ' Без выравнивания записи стоят по середине: к краям звук расходится с видео на половину этого.'}
-            </div>
+            {drift.active.length
+              ? 'Как в предпросмотре. Исправлено записей — ' + drift.active.length + ' из ' + state.audio.driftReview.length + '. Не перемещайте папку «TimesynCam Drift».'
+              : 'Звук рекордеров — из оригиналов, как в предпросмотре.'}
           </div>
         )}
         <div className="export-options">
+          {hasRecorder && <div className="export-sound">
+            <div className="export-options-title">Звук рекордеров</div>
+            <div className="export-check" aria-live="polite">
+              {useWav ? 'Звук сохранится без округления до кадра. Паузы останутся на месте.' :
+                <>
+                  {plan.pairMs >= 0.1 && <div>Из-за округления сдвиг между микрофонами изменится на величину до {ms(plan.pairMs)}.</div>}
+                  {plan.gaps > 0 && <details>
+                    <summary>Возможны пропуски звука до {ms(plan.gapMs)}. Проверьте {pluralRu(plan.gaps, 'стык', 'стыка', 'стыков')}.</summary>
+                    <div className="export-joins">
+                      {plan.risks.map((r, i) => <div key={i}>{formatClockTime(r.at, 0)} · {r.name} · {ms(r.ms)}</div>)}
+                    </div>
+                  </details>}
+                  {!plan.extraLanes && !plan.gaps && plan.pairMs < 0.1 && <div>Дополнительных разрывов между записями нет.</div>}
+                </>}
+              {plan.extraLanes > 0 && <div>{useWav ? `Оба фрагмента сохранятся. Дополнительных дорожек — ${plan.extraLanes}.` :
+                'Границы записей перекрываются. При обычном экспорте конец записи может обрезаться.'}</div>}
+              {cameraMs >= 0.1 && <div>Сдвиг относительно звука камер до {ms(cameraMs)}.</div>}
+            </div>
+            <label className={`check${unavailable ? ' disabled' : ''}`}>
+              <input type="checkbox" checked={useWav} disabled={!!unavailable} onChange={e => setPrecise(e.target.checked)} />
+              <span>Сохранить точный звук в отдельных WAV
+                <span className="hint">{unavailable || <>Каждый микрофон отдельно, без округления до кадра.
+                  Готовые WAV используем повторно. Новые сохраним с вашего разрешения в подпапках «TimesynCam Audio …» рядом с исходниками.
+                  Если запись собрана из нескольких папок, WAV будет рядом с первым фрагментом.
+                  Для полного комплекта нужно около {Math.ceil(plan.bytes / 1e6).toLocaleString('ru-RU')} МБ.</>}</span>
+              </span>
+            </label>
+          </div>}
           <div className="export-options-title">Дополнительно <span className="muted">· по умолчанию выключено</span></div>
           {problemCount > 0 && (
             <label className="check">
@@ -241,19 +266,24 @@ export function ExportDialog() {
             </span>
           </label>
         </div>
+        </fieldset>
         <div className="note">
-          Оригинальные файлы не меняются — в XML только ссылки на них и их места на таймлинии. Каждая камера — на своей дорожке,
-          таймлиния начинается с 00:00:00:00 — с первого клипа съёмки ({rateValue({ num: Number(rateKey.split('/')[0]), den: Number(rateKey.split('/')[1]) }).toFixed(3).replace(/\.?0+$/, '')} к/с).
+          Оригиналы сохраняются. Каждая камера — на своей дорожке,
+          таймлиния начинается с 00:00:00:00 — с первого клипа съёмки ({rateValue({ num, den }).toFixed(3).replace(/\.?0+$/, '')} к/с).
           {errors > 0 && <><br /><b style={{ color: 'var(--danger)' }}>Есть ошибки ({errors}):</b> накладывающиеся клипы уйдут на дополнительную дорожку камеры.</>}
           {format === 'fcpxml'
-            ? <><br />{!multicam && <>Камеры идут парами V1/A1, V2/A2 и дальше. Рекордеры идут ниже камер. </>}Звук рекордера ставится точно до сэмпла.<br />Resolve: File → Import → Timeline.</>
+            ? <><br />{!multicam && hasRecorder && cameraHasAudio && !noCamAudio && <>При импорте Resolve может изменить порядок звуковых дорожек. Сверяйте их по именам клипов. </>}Звук рекордера можно разместить точнее одного кадра.<br />Resolve: File → Import → Timeline.</>
             : format === 'resolve-xml'
-              ? <><br />Звук камер — парами к видео: A1 и A2 — левый и правый канал камеры на V1, дальше вверх по видео; рекордеры — ниже всех. Картинка и звук клипа связаны. В XML каждый канал — на своей дорожке: так устроен формат.{hasRecorder && <> Звук рекордера встаёт с точностью до кадра.</>}<br />Resolve: File → Import → Timeline.</>
-              : <><br />Звук камер — парами к видео: A1 и A2 — левый и правый канал камеры на V1, дальше по видео; рекордеры — ниже всех. В XML каждый канал звука — на своей дорожке: так устроен формат.{hasRecorder && <> Звук рекордера в XML встаёт с точностью до кадра.</>}<br />Premiere Pro: File → Import.</>}
+              ? <><br />Звук камер — парами к видео: A1 и A2 — левый и правый канал камеры на V1, дальше вверх по видео; рекордеры — ниже всех. Картинка и звук клипа связаны. В XML каждый канал — на своей дорожке: так устроен формат.{hasRecorder && !useWav && <> Начало WAV округляется до кадра.</>}<br />Resolve: File → Import → Timeline.</>
+              : <><br />Звук камер — парами к видео: A1 и A2 — левый и правый канал камеры на V1, дальше по видео; рекордеры — ниже всех. В XML каждый канал звука — на своей дорожке: так устроен формат.{hasRecorder && !useWav && <> Начало WAV округляется до кадра.</>}<br />Premiere Pro: File → Import.</>}
         </div>
+        {failure && <div role="alert" className="export-error">{failure}</div>}
         <div className="dialog-actions">
-          <button className="btn" onClick={() => dispatch({ type: 'export-open', open: false })}>Отмена</button>
-          <button className="btn primary" disabled={busy || !!state.exportRun} onClick={save}>{busy ? progress ?? 'Сохраняю…' : format === 'fcpxml' ? 'Сохранить FCPXML' : 'Сохранить XML'}</button>
+          <button className="btn" disabled={stopping} onClick={() => {
+            if (!busy) dispatch({ type: 'export-open', open: false });
+            else { setStopping(true); api.cancelExport(); }
+          }}>{stopping ? 'Останавливаю…' : 'Отмена'}</button>
+          <button className="btn primary" disabled={busy} onClick={save}>{busy ? (useWav ? `${progress.checking ? 'Проверяю' : 'Записываю'} WAV · ${progress.percent}%` : 'Сохраняю…') : format === 'fcpxml' ? 'Сохранить FCPXML' : 'Сохранить XML'}</button>
         </div>
       </div>
     </div>

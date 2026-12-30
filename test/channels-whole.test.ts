@@ -9,7 +9,7 @@ import { bandFeatures, FEAT_SR, FINE_SR, pickChannel } from '../src/core/audioFe
 import { peakDb, SILENCE_DB } from '../src/core/audioSync.ts';
 import type { AudioFetch } from '../src/core/audioSync.ts';
 import type { ClipMeta } from '../src/core/types.ts';
-import { audioWholeFeatures } from '../src/main/audio.ts';
+import { audioFeatures, audioSamples, audioWaveform, audioWholeFeatures, clearAudioCaches, sampleKey, syncSamples } from '../src/main/audio.ts';
 import { runTool } from '../src/main/ffmpeg.ts';
 import { camera, clip, T16 } from './fixtures.ts';
 import { BURSTS, record, rng } from './sound.ts';
@@ -30,6 +30,27 @@ async function wav(path: string, channels: Float32Array[]) {
   await ffmpeg(['-f', 'f32le', '-ar', String(FEAT_SR), '-ac', String(channels.length), '-i', raw, '-c:a', 'pcm_s16le', path]);
 }
 
+test('Ошибку чтения отличаем от тишины, выключенную камеру не проверяем', async () => {
+  const cams = ['Файл', 'Тишина', 'Отключена'].map((name) =>
+    camera(name, [clip({ name: name + '.wav', audioChannels: 1, durationSec: 5, recordedSec: 5, start: T16 })]));
+  const reads: string[] = [];
+  const result = await alignByAudio(cams, runSync(cams), {
+    features: async (c) => {
+      reads.push(c.name);
+      if (c.name !== 'Тишина.wav') return null;
+      return { feat: bandFeatures(new Float32Array(FEAT_SR * 5), FEAT_SR).feat, peakDb: -120, channel: 0 };
+    },
+    samples: async () => null,
+  }, { searchSec: 30, maxAnchors: 8, isEnabled: (id) => id !== cams[2].id });
+  assert.deepEqual(reads.sort(), ['Тишина.wav', 'Файл.wav']);
+  assert.deepEqual(result.cameras.map((r) => r.status), ['unreadable', 'silent', 'disabled']);
+  const issues = result.issues.filter((i) => i.cameraId === cams[0].id);
+  assert.equal(issues.length, 1);
+  assert.match(issues[0].title, /не удалось прочитать звук/);
+  assert.match(issues[0].details ?? '', /Файл\.wav/);
+  assert.deepEqual(issues[0].actions, [{ kind: 'show-clip', clipId: cams[0].clips[0].id }]);
+});
+
 // Рекордер с разным звуком в каналах: первую половину общий звук с камерами слышит только левый канал, вторую —
 // только правый, а в правом в первой половине громкий посторонний звук (банкет за стеной).
 const D = 300;
@@ -42,6 +63,80 @@ const party: Burst[] = [];
 const leftBursts = BURSTS.filter((b) => b.t < HALF);
 const rightBursts = [...BURSTS.filter((b) => b.t >= HALF), ...party];
 
+test('Кэш звука различает близкие окна, замену и исчезновение исходника', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'timesyncam-cache-'));
+  const path = join(dir, 'clip.wav');
+  const read = () => Promise.all([audioFeatures(path, 0, 1), audioWaveform(path), audioWholeFeatures(path, 2)]);
+  try {
+    const samples = Float32Array.from({ length: 2 * FEAT_SR }, (_, i) => 0.6 * Math.sin(i / 5));
+    await wav(path, [samples]);
+    const [piece, wave, whole] = await read();
+    assert.ok(piece && wave && whole && wave.some(Boolean) && piece.peakDb > SILENCE_DB);
+    const hit = await read();
+    assert.ok(hit[0] === piece && hit[1] === wave && hit[2] === whole);
+    const next = await audioFeatures(path, 0.004, 1);
+    assert.ok(next && next !== piece, 'другое начало окна');
+    const raw = await syncSamples(path, 0, 1, 0);
+    assert.ok(raw?.some(Boolean));
+    raw!.fill(0);
+    assert.deepEqual(await syncSamples(path, 0, 1, 0), await audioSamples(path, 0, 1, 0));
+    assert.deepEqual(await syncSamples(path, .004, 1, 0), await audioSamples(path, .004, 1, 0));
+    assert.deepEqual(await syncSamples(path, 0, 1, 0, { start: .19 }), await audioSamples(path, 0, 1, 0, { start: .19 }));
+    const key = (t: number, first = 0, copy = false) => sampleKey(path, t, .25, 0, { start: first, copy });
+    assert.equal(await key(1.125), await key(1.12500001));
+    assert.notEqual(await key(1.125049), await key(1.125051));
+    assert.notEqual(await key(.1, .19), await key(.10003, .19));
+    assert.notEqual(await key(.25, .19), await key(.25, .19, true));
+    for (const t of [1.125, 1.12500001, 1.125049, 1.125051, .1, .10003]) {
+      const timing = { start: .19 };
+      assert.deepEqual(await syncSamples(path, t, .25, 0, timing), await audioSamples(path, t, .25, 0, timing));
+    }
+    await wav(path, [samples.fill(0)]);
+    assert.equal((await syncSamples(path, 0, 1, 0))?.some(Boolean), false);
+    const [quiet, flat, silent] = await read();
+    assert.ok(quiet && quiet.peakDb < SILENCE_DB && flat && !flat.some(Boolean) && silent && silent.peakDb < SILENCE_DB);
+    await rm(path);
+    assert.equal(await syncSamples(path, 0, 1, 0), null);
+    assert.deepEqual(await read(), [null, null, null]);
+  } finally {
+    clearAudioCaches();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('Пауза посреди чтения не меняет ни один канал аудиоотпечатка', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'timesyncam-pause-'));
+  try {
+    const path = join(dir, 'stereo.wav');
+    await wav(path, [
+      record(T16, D, FEAT_SR, 0.5, 11, { bursts: leftBursts }),
+      record(T16, D, FEAT_SR, 0.5, 12, { bursts: rightBursts }),
+    ]);
+    const uninterrupted = await audioWholeFeatures(path, D);
+    assert.ok(uninterrupted?.alt);
+    clearAudioCaches();
+    let control: ((paused: boolean) => void) | undefined;
+    let held = false, resumed = false, advanced = false;
+    const actual = await audioWholeFeatures(path, D, undefined, seconds => {
+      if (held && !resumed) advanced = true;
+      if (!held && control && seconds > 0 && seconds < D - 1) {
+        held = true;
+        control(true);
+        setTimeout(() => { resumed = true; control?.(false); }, 80);
+      }
+    }, notify => {
+      control = notify;
+      return () => { control = undefined; };
+    });
+    assert.ok(held && resumed && !advanced);
+    assert.equal(control, undefined);
+    assert.deepEqual(actual, uninterrupted);
+  } finally {
+    clearAudioCaches();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test('Отпечаток всего стереофайла: при разном звуке в каналах второй канал хранится запасным, при одинаковом — нет', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'tsc-ch-'));
   try {
@@ -49,6 +144,9 @@ test('Отпечаток всего стереофайла: при разном 
     const right = record(T16, D, FEAT_SR, 0.5, 12, { bursts: rightBursts });
     const rec = join(dir, 'rec.wav');
     await wav(rec, [left, right]);
+    for (const channel of [0, 1, 0]) {
+      assert.deepEqual(await syncSamples(rec, 1.125, 3, channel), await audioSamples(rec, 1.125, 3, channel));
+    }
     const a = (await audioWholeFeatures(rec, D))!;
     assert.ok(a.alt, 'запасного канала нет');
     assert.notEqual(a.alt!.channel, a.channel);

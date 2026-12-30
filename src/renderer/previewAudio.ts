@@ -4,11 +4,11 @@
 // у плеера каждого окна свои часы, и они расходятся на десятки миллисекунд.
 import type { Camera, ClipMeta, Placement } from '../core/types.ts';
 import { api } from './api.ts';
+import { MediaQueue } from '../core/readQueue.ts';
 
 const SR = 48000;
 const CHUNK = 8; // секунд звука в одном куске; куски — по сетке таймлинии, чтобы прочитанное шло в дело повторно
 const LEAD = CHUNK; // следующий кусок читается, как только начал звучать текущий: впереди всегда 8–16 с звука
-const START_LIMIT = 30; // столько ждём первые куски всех дорожек; что не успело — вступит позже, но на своём месте
 const START_DELAY = 0.06; // запас на старт после того, как куски готовы
 const CACHE_BYTES = 256 * 1024 * 1024; // буфер прочитанного звука: около 20 минут звука дорожек
 // Громкость дорожек выравнивается по громким местам: петличка или рекордер, записанные на 15–20 дБ тише камер,
@@ -52,6 +52,7 @@ const playable = (c: ClipMeta) => c.audioChannels > 0 && c.captureFps === null;
 // повторное прослушивание того же места берёт их из памяти; одинаковый кусок, заказанный дважды, читается один раз.
 const cache = new Map<string, Float32Array>();
 const inflight = new Map<string, Promise<Float32Array | null>>();
+const reads = new MediaQueue(8, 2);
 let cacheBytes = 0;
 function cachedPiece(key: string, load: () => Promise<Float32Array | null>): Promise<Float32Array | null> {
   const hit = cache.get(key);
@@ -111,7 +112,7 @@ export class PreviewAudio {
     return this.t0 + Math.max(0, this.ctx.currentTime - this.c0);
   }
 
-  async start(at: number, cameras: Camera[], placements: Placement[], audible: (cameraId: string) => boolean): Promise<void> {
+  async start(at: number, cameras: Camera[], placements: Placement[], audible: (cameraId: string) => boolean, video?: Promise<void>): Promise<void> {
     this.stop();
     const session = ++this.session;
     if (!this.ctx) {
@@ -134,8 +135,7 @@ export class PreviewAudio {
     if (this.ctx.state !== 'running') await Promise.race([this.ctx.resume().catch(() => undefined), new Promise((r) => setTimeout(r, 1500))]);
     if (session !== this.session) return;
     if (this.ctx.state !== 'running') {
-      this.running = false;
-      return;
+      throw new Error('Не удалось запустить звуковое устройство. Проверьте вывод звука.');
     }
     this.update(cameras, placements, audible);
     // Каждая дорожка читает с места курсора. Раньше дорожка, звучавшая в прошлый раз, продолжала с того места,
@@ -150,13 +150,18 @@ export class PreviewAudio {
     const on = [...this.tracks.entries()].filter(([, tr]) => tr.on);
     let ready = 0;
     this.onLoading?.({ ready, total: on.length, playing: false });
-    const first = on.map(([id, tr]) => this.fill(id, tr, session).then(() => {
+    const first = on.map(async ([id, tr]) => {
+      do {
+        await this.fill(id, tr, session);
+      } while (session === this.session && tr.on && tr.ready < at + CHUNK);
       if (session === this.session) this.onLoading?.({ ready: ++ready, total: on.length, playing: false });
-    }));
-    await Promise.race([Promise.all(first), new Promise((r) => setTimeout(r, START_LIMIT * 1000))]);
+    });
+    await Promise.all(first);
     if (session !== this.session) return;
     this.lagging = -1;
     this.onLoading?.(null);
+    await video;
+    if (session !== this.session) return;
     this.c0 = this.ctx.currentTime + START_DELAY;
     for (const p of this.pending.splice(0)) this.place(p.cameraId, p.buffer, p.at);
     this.timer = setInterval(() => this.pump(session), 200);
@@ -217,6 +222,11 @@ export class PreviewAudio {
     }
   }
 
+  starved(at: number) {
+    for (const tr of this.tracks.values()) if (tr.on && tr.ready < at) return true;
+    return false;
+  }
+
   private pump(session: number): void {
     if (session !== this.session) return;
     const pos = this.position();
@@ -224,7 +234,12 @@ export class PreviewAudio {
     let lagging = 0;
     for (const [id, tr] of this.tracks) {
       if (!tr.on) continue;
-      if (!tr.busy && tr.until < pos + LEAD) void this.fill(id, tr, session);
+      if (!tr.busy && tr.until < pos + LEAD) {
+        void this.fill(id, tr, session).catch(() => {
+          // Не помечаем пропущенный звук как готовый. На границе общий старт повторит чтение.
+          if (session === this.session) tr.busy = true;
+        });
+      }
       if (tr.ready < pos) lagging += 1;
     }
     // Дорожка не успела прочитать звук к месту курсора — показываем, что она догружается (вступит на своём месте).
@@ -250,8 +265,17 @@ export class PreviewAudio {
         const b = Math.min(p.end - p.start, to - p.start);
         if (b - a < 0.01) return;
         const key = `${clip.path}|${clip.audioStartSec ?? 0}|${a.toFixed(4)}|${(b - a).toFixed(4)}`;
-        const data = await cachedPiece(key, () => api.previewAudio(clip.path, a, b - a, clip.audioStartSec ?? 0));
-        if (!data || !data.length || session !== this.session || !this.ctx) return;
+        // Готовый звук не ждёт диска. При перемотке не запускаем чтения,
+        // оставшиеся в очереди от старой позиции.
+        const request = () => cachedPiece(key, () => api.previewAudio(clip.path, a, b - a, clip.audioStartSec ?? 0));
+        const data = cache.has(key) || inflight.has(key) ? await request() :
+          await reads.run(api.medium?.(clip.path), () => session === this.session && tr.on ? request() : Promise.resolve(null));
+        if (session !== this.session || !this.ctx || !tr.on) return;
+        if (!data?.length) {
+          if (p.end > this.t0)
+            throw new Error(`Не удалось прочитать звук «${clip.name}». Проверьте файл или отключите дорожку.`);
+          return;
+        }
         this.level(cameraId, tr, loudLevel(data));
         const buffer = this.ctx.createBuffer(1, data.length, SR);
         buffer.getChannelData(0).set(data);

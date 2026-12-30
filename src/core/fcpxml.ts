@@ -4,7 +4,7 @@
 import type { Camera, ClipMeta, Rate, SyncResult } from './types.ts';
 import { trackOrder } from './trackOrder.ts';
 import { laneName } from './channels.ts';
-import { nominalRate, parseTc, rateValue, tcToFrameCount } from './timecode.ts';
+import { bwfOrigin, nominalRate, parseTc, rateValue, sameRate, tcToFrameCount } from './timecode.ts';
 import type { ExportOptions } from './fcp7.ts';
 import { timelineOrigin } from './fcp7.ts';
 
@@ -39,26 +39,40 @@ function addFrames(start: string, count: number, rate: Rate): string {
   return t(Number(num) * rate.num + count * rate.den * Number(den), Number(den) * rate.num);
 }
 
-// Начало файла по его тайм-коду: в кадрах клипа (видео) или в сэмплах (звук с BWF).
+// Начало видео — в кадрах клипа.
 function assetStartFrames(c: ClipMeta, r: Rate): number {
   if (!c.tc || c.tc.source === 'bwf') return 0;
   const parts = parseTc(c.tc.text);
   const nominal = nominalRate(rateValue(r));
   return parts && parts.f < nominal ? tcToFrameCount(parts, nominal) : 0;
 }
-function assetStartSamples(c: ClipMeta, sr: number): number {
-  return c.tc?.source === 'bwf' ? Math.round(c.tc.seconds * sr) : 0;
+
+// Эти же границы использует проверка до сохранения.
+export function recorderFrames(exact: number, duration: number, fps: number, sr: number) {
+  const offset = Math.ceil(exact - 1e-9);
+  const trim = Math.round(((offset - exact) / fps) * sr);
+  return { offset, trim, frames: Math.max(1, Math.floor((duration - trim / sr) * fps + 1e-6)) };
 }
 
 export function buildFcpxml(cameras: Camera[], result: SyncResult, opts: ExportOptions): string {
   const seq = opts.rate;
   const seqFps = rateValue(seq);
+  // Дробную часть начала BWF Resolve принимает за дополнительную обрезку.
+  // На границе ровно в полкадра сохраняем исходную метку в описании файла.
+  // Вхождение на таймлинии отсчитываем от начала кадра, срез — в отсчётах.
+  const audioStart = (c: ClipMeta, trim?: number) => {
+    const sr = c.audioSampleRate ?? 48000;
+    if (c.tc?.source !== 'bwf') return samples(trim ?? 0, sr);
+    const origin = bwfOrigin(c.tc.seconds, sr, seq);
+    if (trim === undefined && origin.halfFrame) return samples(origin.samples, sr);
+    return addFrames(samples(trim ?? 0, sr), origin.frame, seq);
+  };
   const clipsById = new Map<string, ClipMeta>();
   for (const cam of cameras) for (const c of cam.clips) clipsById.set(c.id, c);
 
   // Таймлиния начинается с 00:00:00:00 — с первого клипа съёмки, остальные стоят от него на своих местах.
   // С тайм-кодом времени суток клипы оказывались за много часов от начала, и DaVinci зависал на импорте.
-  const seqStartEpoch = timelineOrigin(result.placements.map((p) => ({ start: p.start, weight: p.end - p.start, exact: !clipsById.get(p.clipId)?.hasVideo })), seqFps);
+  const seqStartEpoch = opts.origin ?? timelineOrigin(result.placements.map((p) => ({ start: p.start, shift: opts.appliedShifts?.get(p.clipId), weight: p.end - p.start, exact: !clipsById.get(p.clipId)?.hasVideo })), seqFps);
 
   const formats = new Map<string, string>();
   const formatXml: string[] = [`<format id="r0" frameDuration="${frames(1, seq)}" width="${opts.width}" height="${opts.height}"/>`];
@@ -89,7 +103,7 @@ export function buildFcpxml(cameras: Camera[], result: SyncResult, opts: ExportO
       const dur = c.frames ?? Math.round(c.durationSec * rateValue(r));
       timing = `start="${frames(assetStartFrames(c, r), r)}" duration="${frames(dur, r)}" hasVideo="1" format="${formatOf(c)}"`;
     } else {
-      timing = `start="${samples(assetStartSamples(c, sr), sr)}" duration="${samples(Math.round(c.durationSec * sr), sr)}"`;
+      timing = `start="${audioStart(c)}" duration="${samples(Math.round(c.durationSec * sr), sr)}"`;
     }
     assetXml.push(`<asset id="${id}" name="${esc(c.name)}" ${timing}${audio}><media-rep kind="original-media" src="${esc(fileUrl(c.path))}"/></asset>`);
     return id;
@@ -131,7 +145,7 @@ export function buildFcpxml(cameras: Camera[], result: SyncResult, opts: ExportO
   // количеством материала, выше — те, где его меньше; без неё — первая камера lane 1 (V1), вторая lane 2 (V2).
   // Звук без видео — под основной, сверху вниз по порядку дорожек.
   const byMaterial = opts.materialOrder ?? true;
-  const ordered = trackOrder(cameras, byMaterial);
+  const ordered = opts.preordered ? cameras : trackOrder(cameras, byMaterial);
   const videoOrder = byMaterial ? [...ordered].reverse() : ordered;
   for (const cam of videoOrder) {
     const own = result.placements.filter((p) => p.cameraId === cam.id && clipsById.get(p.clipId)?.hasVideo);
@@ -156,10 +170,10 @@ export function buildFcpxml(cameras: Camera[], result: SyncResult, opts: ExportO
       } else {
         // Звук: клип встаёт на следующий кадр, а пропущенная доля кадра срезается с начала — сэмпл в сэмпл.
         const sr = c.audioSampleRate ?? 48000;
-        offset = Math.ceil(exact - 1e-9);
-        const trim = Math.round(((offset - exact) / seqFps) * sr);
-        start = samples(assetStartSamples(c, sr) + trim, sr);
-        durFrames = Math.max(1, Math.floor((c.durationSec - trim / sr) * seqFps + 1e-6));
+        const range = recorderFrames(exact, c.durationSec, seqFps, sr);
+        offset = range.offset;
+        start = audioStart(c, range.trim);
+        durFrames = range.frames;
       }
       // Клипы одной дорожки не должны накладываться — из-за округления до кадра или хода часов. Укорачивается
       // хвост предыдущего: место следующего найдено по звуку, сдвигать его нельзя.
@@ -185,7 +199,7 @@ export function buildFcpxml(cameras: Camera[], result: SyncResult, opts: ExportO
     const r = c.rate ?? seq;
     const [start, duration] = c.hasVideo
       ? [frames(assetStartFrames(c, r), r), frames(c.frames ?? Math.round(c.durationSec * rateValue(r)), r)]
-      : [samples(assetStartSamples(c, sr), sr), samples(Math.round(c.durationSec * sr), sr)];
+      : [audioStart(c), samples(Math.round(c.durationSec * sr), sr)];
     return `<asset-clip ref="${assetOf(c)}" start="${start}" duration="${duration}" name="${esc(c.name)}"${c.hasVideo ? ` format="${formatOf(c)}"` : ''} tcFormat="NDF">${keyword(c, start, duration)}</asset-clip>`;
   });
 
@@ -225,16 +239,26 @@ export function buildFcpxml(cameras: Camera[], result: SyncResult, opts: ExportO
   } else {
     type Entry = (typeof entries)[number];
     type Connected = { entry: Entry; lane: number; media: 'video' | 'audio' };
+    // При разных FPS тайм-код камеры может попадать между кадрами таймлинии.
+    // Resolve принимает эту дробь за обрезку. Отсчитываем вложения от нуля,
+    // оставляя исходный тайм-код у файла и у точек входа video/audio.
+    const localStart = (e: Entry) => {
+      const r = e.c.rate;
+      return r && !sameRate(r, seq) ? '0s' : e.start;
+    };
     const body = (e: Entry, media: Connected['media'], offset: string, lane = 0, children = '') => {
       if (!e.c.hasVideo) return clipXml(e, offset, lane);
+      const start = localStart(e);
       const duration = frames(e.dur, seq);
       const position = lane ? ` lane="${lane}"` : '';
-      const format = media === 'video' ? ` format="${formatOf(e.c)}"` : '';
-      const source = `<${media} ref="${assetOf(e.c)}" offset="${e.start}" start="${e.start}" duration="${duration}"/>`;
-      return `<clip name="${esc(e.c.name)}"${position} offset="${offset}" start="${e.start}" duration="${duration}"${format} tcFormat="NDF">${source}${children}${keyword(e.c, e.start, duration)}</clip>`;
+      // Длительность clip измерена в кадрах таймлинии. FPS камеры остаётся у asset.
+      // Иначе Resolve обрезает видео при 23,976 → 25, оставляя звук полной длины.
+      const format = media === 'video' ? ' format="r0"' : '';
+      const source = `<${media} ref="${assetOf(e.c)}" offset="${start}" start="${e.start}" duration="${duration}"/>`;
+      return `<clip name="${esc(e.c.name)}"${position} offset="${offset}" start="${start}" duration="${duration}"${format} tcFormat="NDF">${source}${children}${keyword(e.c, start, duration)}</clip>`;
     };
-    // V1 занимает основную линию. Звук камеры получает собственную дорожку с тем же номером.
-    // Рекордеры начинаются после всех видео, даже если на части видео нет звука.
+    // Задаём V1 на основной линии, звук — по номерам камер, затем рекордеры.
+    // При импорте Resolve может уплотнять дорожки и менять их нумерацию.
     const connected: Connected[] = [];
     for (const e of entries) {
       if (e.lane > 1) connected.push({ entry: e, lane: e.lane - 1, media: 'video' });
@@ -259,7 +283,7 @@ export function buildFcpxml(cameras: Camera[], result: SyncResult, opts: ExportO
     for (const e of primary) {
       if (e.offset > end) spine.push(gap(end, e.offset));
       end = e.offset + e.dur;
-      spine.push(body(e, 'video', frames(e.offset, seq), 0, childrenOf(e.start, e.offset, end)));
+      spine.push(body(e, 'video', frames(e.offset, seq), 0, childrenOf(localStart(e), e.offset, end)));
     }
     if (end < endFrame || !spine.length) spine.push(gap(end, Math.max(1, endFrame)));
     spineXml = spine.join('\n');

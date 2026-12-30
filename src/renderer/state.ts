@@ -1,5 +1,6 @@
 import type { Camera, ClipMeta, Issue, SyncResult, TimecodeTrust } from '../core/types.ts';
-import type { AudioSyncResult } from '../core/audioSync.ts';
+import { heardCameras, type AudioSyncResult, type SyncProgress } from '../core/audioSync.ts';
+import { runSync } from '../core/sync.ts';
 import type { ControlFrame, QrResult } from '../core/qrSync.ts';
 import { applyRelocation, relocateFrames, type Relocation } from '../core/sync.ts';
 import { cameraGroups, groupsSignature, splitByCamera } from '../core/split.ts';
@@ -43,6 +44,7 @@ export interface State {
   activeCameraId: string | null;
   selectedClipId: string | null;
   playhead: number | null;
+  seekRevision: number;
   playing: boolean;
   viewport: Viewport | null;
   exportOpen: boolean;
@@ -53,7 +55,7 @@ export interface State {
   syncMenuOpen: boolean;
   materialOrder: boolean; // дорожки по количеству материала (выбор в окне перед синхронизацией)
   orderAsk: SyncMode | null; // открыто окно «Расставить источники по продолжительности?» — режим, выбранный в меню
-  audioRun: { done: number; total: number; frac: number } | null; // идёт сверка по звуку; frac — доля работы, только растёт
+  audioRun: (SyncProgress & { frac: number; started: number; updated: number; phaseStarted: number; pausedMs: number }) | null;
   audio: AudioSyncResult | null;
   controlFrames: Record<string, ControlFrame>; // по клипу — где отмечен контрольный кадр
   qrResults: Record<string, QrResult | null>; // прочитанные экраны: ключ «клип@секунда»
@@ -68,7 +70,8 @@ export interface State {
   // Фоновая работа, которая идёт дольше минуты, — в общем состоянии, а не в окне, где её начали: сменили вкладку
   // или закрыли окно экспорта — ход виден в строке состояния, а кнопка не даёт запустить второй раз.
   reportRun: { done: number; total: number } | null;
-  exportRun: string | null;
+  correctDrift: boolean;
+  useDrift: boolean;
   exportHint: boolean; // синхронизация закончилась — подсказка у кнопки «Экспорт»
   mix: { muted: string[]; solo: string[] }; // Mute и Solo дорожек — как в монтажке
   qrScreenOpen: boolean;
@@ -121,6 +124,7 @@ export const initialState: State = {
   activeCameraId: null,
   selectedClipId: null,
   playhead: null,
+  seekRevision: 0,
   playing: false,
   viewport: null,
   exportOpen: false,
@@ -144,7 +148,8 @@ export const initialState: State = {
   soundOn: true,
   soundLoading: null,
   reportRun: null,
-  exportRun: null,
+  correctDrift: false,
+  useDrift: false,
   exportHint: false,
   mix: { muted: [], solo: [] },
   qrScreenOpen: false,
@@ -174,6 +179,7 @@ export type Action =
   | { type: 'view-mode'; mode: 'multi' | 'single'; cameraId?: string }
   | { type: 'select-clip'; clipId: string | null }
   | { type: 'playhead'; at: number }
+  | { type: 'tick'; at: number; revision: number }
   | { type: 'play'; playing: boolean }
   | { type: 'viewport'; viewport: Viewport }
   | { type: 'export-open'; open: boolean }
@@ -183,8 +189,9 @@ export type Action =
   | { type: 'update'; update: { version: string } | null }
   | { type: 'sync-menu'; open: boolean }
   | { type: 'sync-mode'; mode: SyncMode }
-  | { type: 'audio-start' }
-  | { type: 'audio-progress'; done: number; total: number }
+  | { type: 'audio-start'; now: number }
+  | { type: 'recheck'; clipId: string; apply: boolean; at: string }
+  | { type: 'audio-progress'; progress: SyncProgress; now: number }
   | { type: 'audio-done'; result: AudioSyncResult | null }
   | { type: 'set-audio-assist'; cameraId: string; on: boolean }
   | { type: 'set-control'; frame: ControlFrame }
@@ -197,7 +204,8 @@ export type Action =
   | { type: 'sound'; on: boolean }
   | { type: 'sound-loading'; loading: SoundLoading | null }
   | { type: 'report-run'; run: { done: number; total: number } | null }
-  | { type: 'export-run'; text: string | null }
+  | { type: 'correct-drift'; enabled: boolean }
+  | { type: 'use-drift'; enabled: boolean }
   | { type: 'export-hint'; show: boolean }
   | { type: 'mix'; cameraId: string; kind: 'mute' | 'solo' }
   | { type: 'clear-all' }
@@ -337,7 +345,9 @@ export function reducer(state: State, a: Action): State {
     case 'select-clip':
       return { ...state, selectedClipId: a.clipId };
     case 'playhead':
-      return { ...state, playhead: a.at };
+      return { ...state, playhead: a.at, seekRevision: state.seekRevision + 1 };
+    case 'tick':
+      return state.playing && a.revision === state.seekRevision ? { ...state, playhead: a.at } : state;
     case 'play':
       return { ...state, playing: a.playing };
     case 'viewport':
@@ -361,13 +371,62 @@ export function reducer(state: State, a: Action): State {
       return { ...state, materialOrder: a.on };
     case 'sync-mode':
       return { ...state, syncMode: a.mode };
+    case 'recheck': {
+      const { audio, sync } = state;
+      const id = a.clipId, r = audio?.rechecks?.[id];
+      if (!audio || !sync || !r || a.apply === r.applied || !canExport(state)) return state;
+      const current = sync.placements.find(p => p.clipId === id);
+      const ref = sync.placements.find(p => p.clipId === r.refId);
+      // Не оставляем ранее применённую поправку без исходной опоры.
+      const dependent = Object.values(audio.rechecks ?? {}).some(other => other.applied && other.refId === id);
+      const corrections = { ...audio.corrections };
+      if (a.apply) corrections[id] = (r.original ?? 0) + r.shift;
+      else if (r.original === null) delete corrections[id];
+      else corrections[id] = r.original;
+      const next = runSync(state.cameras, corrections, new Set([...heardCameras(audio), ...state.controlFixed]), audio.channelPairs);
+      const positions = new Map(next.placements.map(p => [p.clipId, p]));
+      const moved = positions.get(id);
+      let blocked: string | undefined;
+      if (!current) blocked = 'Сначала верните клип на таймлинию.';
+      else if (dependent) blocked = 'Клип служит опорой для другой поправки. Сначала отмените её.';
+      else if (a.apply && (!ref || Math.abs(current.start - ref.start - (r.start - r.refStart)) > .001))
+        blocked = 'Положение клипа или опоры изменилось. Повторите синхронизацию.';
+      else if (!moved || next.placements.length !== sync.placements.length || sync.placements.some(p => {
+        const q = positions.get(p.clipId);
+        const delta = p.clipId === id ? (a.apply ? r.shift : -r.shift) : 0;
+        return !q || Math.abs(q.start - p.start - delta) > .001 || Math.abs(q.end - p.end - delta) > .001;
+      })) blocked = 'Не удалось сдвинуть только этот клип. Положение сохранено.';
+      else if (a.apply && next.placements.some(p => p.clipId !== id && p.cameraId === moved.cameraId &&
+        Math.min(p.end, moved.end) - Math.max(p.start, moved.start) > .001))
+        blocked = 'Сдвиг создаст наложение на соседний клип. Положение сохранено.';
+      const action = a.apply ? 'apply' as const : 'undo' as const;
+      const before = current?.start ?? null, after = blocked ? before : moved!.start;
+      const history = [...r.history, { at: a.at, action, before, after, blocked }];
+      const rechecks = { ...audio.rechecks, [id]: { ...r, applied: blocked ? r.applied : a.apply, history } };
+      const log = [...(audio.log ?? []), `Повторная сверка ${id} ${action} ${before} → ${after} ${blocked ?? ''}`];
+      const updated = { ...state, sync: blocked ? sync : next,
+        audio: { ...audio, corrections: blocked ? audio.corrections : corrections, rechecks, log } };
+      return reducer(updated, { type: 'toast', text: blocked ?? (a.apply ? 'Клип сдвинут. Проверьте стык.' : 'Исходное положение восстановлено.') });
+    }
     case 'audio-start':
-      return { ...state, audioRun: { done: 0, total: 0, frac: 0 }, audio: null, exportHint: false };
-    case 'audio-progress':
+      return { ...state, audioRun: { done: 0, total: 0, frac: 0, started: a.now, updated: a.now, phaseStarted: a.now, pausedMs: 0 }, audio: null, exportHint: false };
+    case 'audio-progress': {
+      if (!state.audioRun) return state;
+      const { done, total, activity } = a.progress;
       // Оценка оставшейся работы уточняется по ходу; полоса на кнопке назад не откатывается.
-      return { ...state, audioRun: { done: a.done, total: a.total, frac: Math.max(state.audioRun?.frac ?? 0, a.total ? Math.min(1, a.done / a.total) : 0) } };
+      const share = state.correctDrift ? .9 : .99;
+      const progress = activity?.phase === 'drift' && activity.count
+        ? .9 + .09 * activity.completed / activity.count
+        : total ? Math.min(share, done / total * (state.correctDrift ? share : 1)) : 0;
+      const frac = Math.max(state.audioRun.frac, progress);
+      const prev = state.audioRun;
+      const pause = prev.activity?.pause === 'paused' ? a.now - prev.updated : 0;
+      const phaseStarted = prev.activity?.phase === activity?.phase ? prev.phaseStarted + pause : a.now;
+      return { ...state, audioRun: { done, total, activity, frac, started: prev.started, updated: a.now,
+        phaseStarted, pausedMs: prev.pausedMs + pause } };
+    }
     case 'audio-done':
-      return { ...state, audioRun: null, audio: a.result };
+      return { ...state, audioRun: null, audio: a.result, useDrift: !!a.result?.driftReview?.some(r => r.ok) };
     case 'set-control':
       return { ...state, controlFrames: { ...state.controlFrames, [a.frame.clipId]: a.frame }, version: state.version + 1, controlHint: null };
     case 'clear-control': {
@@ -391,8 +450,10 @@ export function reducer(state: State, a: Action): State {
       return { ...state, soundLoading: a.loading };
     case 'report-run':
       return { ...state, reportRun: a.run };
-    case 'export-run':
-      return { ...state, exportRun: a.text };
+    case 'correct-drift':
+      return { ...state, correctDrift: a.enabled };
+    case 'use-drift':
+      return { ...state, useDrift: a.enabled, correctDrift: a.enabled };
     case 'export-hint':
       return { ...state, exportHint: a.show };
     case 'mix': {
